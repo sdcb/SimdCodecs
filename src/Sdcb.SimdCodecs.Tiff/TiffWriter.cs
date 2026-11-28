@@ -321,5 +321,7 @@ public sealed class TiffWriter : IAsyncDisposable
     }
 
     /// <summary>The deflater every segment goes through (ZLIB framing, <see cref="CompressionLevel.Optimal"/>).</summary>
+    /// <remarks>The bytes come from the runtime's zlib, so another platform's zlib (Android, for one) writes different
+    /// compressed bytes for the same samples; what they inflate to is identical.</remarks>
     internal static ZLibStream NewDeflater(Stream output) => new(output, CompressionLevel.Optimal, leaveOpen: true);
 }

@@ -160,6 +160,10 @@ public sealed record PngWriteOptions : Sdcb.SimdCodecs.Abstractions.EncodeOption
     /// the value it was generated with, and deriving the value from <c>Environment.ProcessorCount</c>
     /// would make a file's bytes depend on the machine that wrote it. That is why this is a count the
     /// caller chooses rather than an "auto" flag.</para>
+    /// <para>"Deterministic" holds per runtime: the compressed bytes come from the runtime's zlib
+    /// (BCL <see cref="System.IO.Compression.ZLibStream"/>), so another platform's zlib (Android, for
+    /// one) writes different bytes for the same pixels and fragment count. The filtered rows, and so
+    /// the decoded image, are identical everywhere.</para>
     /// <para>Row FILTERING is split along the same seams, not just the compression, because a PNG
     /// row is predicted from the unfiltered row above it and so depends on the source image rather
     /// than on anything the previous band produced. That is what makes the whole encode scale rather
