@@ -350,6 +350,47 @@ public sealed class AvifTests
         }
     }
 
+    /// <summary>
+    /// A frame reader recycles a frame's planes once no reference slot and no returned picture holds them: frames
+    /// read in a scrambled order (backward jumps, repeats, keyframe resets) must equal the in-order frames exactly.
+    /// </summary>
+    [Theory]
+    [InlineData("anim-mandelbrot-1280x720-60f-inter.avif")]
+    [InlineData("anim-alpha-640x360-24f-varfps.avif")]
+    [InlineData("anim-screen-testsrc2-1280x720-24f-444.avif")]
+    [InlineData("anim-photo-fuji-1920x1080-30f-10b.avif")]
+    public void FrameReader_RecycledBuffers_DoNotChangeFrames(string fixture)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] data = ReadFixture(fixture);
+        using var inOrder = ImageDecoder.Open(data);
+        int n = inOrder.FrameCount;
+        var first = inOrder.GetFrame(0).Decode(cancellationToken: ct);
+        int size = first.Width * first.Height * 4;
+        first.Dispose();
+        var expected = new byte[n][];
+        for (int i = 0; i < n; i++)
+        {
+            expected[i] = new byte[size];
+            inOrder.GetFrame(i).CopyPixels(null, Abstractions.PixelFormat.Rgba32, expected[i], 0, cancellationToken: ct);
+        }
+
+        using var scrambled = ImageDecoder.Open(data);
+        var rng = new Random(1234);
+        var buf = new byte[size];
+        for (int k = 0; k < n + 8; k++)
+        {
+            int i = k % 5 == 4 ? Math.Max(0, (k / 5) % n) : rng.Next(n);
+            scrambled.GetFrame(i).CopyPixels(null, Abstractions.PixelFormat.Rgba32, buf, 0, cancellationToken: ct);
+            buf.AsSpan().SequenceEqual(expected[i]).ShouldBeTrue($"{fixture} frame {i} (access {k})");
+            if (k % 7 == 0)
+            {
+                scrambled.GetFrame(i).CopyPixels(null, Abstractions.PixelFormat.Rgba32, buf, 0, cancellationToken: ct);
+                buf.AsSpan().SequenceEqual(expected[i]).ShouldBeTrue($"{fixture} frame {i} repeated (access {k})");
+            }
+        }
+    }
+
     [Fact]
     public void ReadInfo_ReportsMetadataWithoutDecoding()
     {

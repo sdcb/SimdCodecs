@@ -44,10 +44,10 @@ internal sealed class Av1FrameHeader
     internal Av1CdfState InitialCdfs { get; } = new();
 
     // Previous segment IDs (loaded from primary_ref_frame for inter_segment_id)
-    internal byte[] PrevSegmentIds { get; private set; } = [];
+    internal byte[] PrevSegmentIds { get; set; } = [];
 
     // Motion field MVs (§7.9): [ref (0..7)][(y8 * w8 + x8) * 2 + comp]
-    internal short[][]? MotionFieldMvs { get; private set; }
+    internal short[][]? MotionFieldMvs { get; set; }
     internal int MotionFieldW8 { get; private set; }
     internal int MotionFieldH8 { get; private set; }
 
@@ -335,13 +335,13 @@ internal sealed class Av1FrameHeader
         if (fh.PrimaryRefFrame == Av1Constants.PrimaryRefNone)
         {
             fh.InitialCdfs.InitDefault(fh.BaseQIdx);
-            fh.PrevSegmentIds = new byte[fh.MiRows * fh.MiCols];
+            fh.PrevSegmentIds = session.PlanePool?.Rent<byte>(fh.MiRows * fh.MiCols, clear: true) ?? new byte[fh.MiRows * fh.MiCols];
         }
         else
         {
             int prevFrameIdx = fh.RefFrameIdx[fh.PrimaryRefFrame];
             var prev = session.RefFrames[prevFrameIdx];
-            fh.PrevSegmentIds = new byte[fh.MiRows * fh.MiCols];
+            fh.PrevSegmentIds = session.PlanePool?.Rent<byte>(fh.MiRows * fh.MiCols, clear: true) ?? new byte[fh.MiRows * fh.MiCols];
             if (fh.SegmentationEnabled && prev.MiCols == fh.MiCols && prev.MiRows == fh.MiRows
                 && prev.SavedSegmentIds.Length == fh.PrevSegmentIds.Length)
             {
@@ -613,7 +613,7 @@ internal sealed class Av1FrameHeader
         var mfmv = new short[Av1Constants.TotalRefsPerFrame][];
         for (int r = Av1Constants.LastFrame; r <= Av1Constants.AltRefFrame; r++)
         {
-            mfmv[r] = new short[w8 * h8 * 2];
+            mfmv[r] = session.PlanePool?.Rent<short>(w8 * h8 * 2, clear: false) ?? new short[w8 * h8 * 2];
             Array.Fill(mfmv[r], short.MinValue);
         }
         fh.MotionFieldMvs = mfmv;

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
@@ -16,12 +17,14 @@ internal sealed partial class Av1InterPredict
     private readonly Av1FrameState _st;
     private readonly Av1DecoderSession _session;
 
-    // Reusable per-tile scratch buffers (max block = 128x128)
-    private readonly int[] _pred0 = new int[128 * 128];
-    private readonly int[] _pred1 = new int[128 * 128];
-    private readonly int[] _obmcPred = new int[128 * 128];
+    // Reusable per-tile scratch buffers (max block = 128x128), rented from the shared pool: a frame makes one tile
+    // decoder per worker, so fresh arrays here were most of a multi-threaded animation's garbage. Cleared like new
+    // arrays; ReturnScratch gives them back when the worker is done.
+    private int[] _pred0 = RentCleared(128 * 128);
+    private int[] _pred1 = RentCleared(128 * 128);
+    private int[] _obmcPred = RentCleared(128 * 128);
     // Intermediate height for scaled refs up to 2x scale: ((127 * 2048 + 1023) >> 10) + 8 = 263 -> 288
-    private readonly int[] _interBuf = new int[288 * 128];
+    private int[] _interBuf = RentCleared(288 * 128);
     private readonly int[] _warpInter = new int[15 * 8];
     private readonly byte[] _mask = new byte[128 * 128];
     private int _maskW;
@@ -42,6 +45,24 @@ internal sealed partial class Av1InterPredict
         _pic = pic;
         _st = st;
         _session = session;
+    }
+
+    private static int[] RentCleared(int length)
+    {
+        int[] a = ArrayPool<int>.Shared.Rent(length);
+        a.AsSpan(0, length).Clear();
+        return a;
+    }
+
+    /// <summary>Returns the scratch buffers to the shared pool; the predictor is not used afterwards.</summary>
+    internal void ReturnScratch()
+    {
+        foreach (int[] a in (int[][])[_pred0, _pred1, _obmcPred, _interBuf])
+        {
+            if (a.Length > 0)
+                ArrayPool<int>.Shared.Return(a);
+        }
+        _pred0 = _pred1 = _obmcPred = _interBuf = [];
     }
 
     internal bool IsScaled(int refFrame)

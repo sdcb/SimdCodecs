@@ -54,8 +54,27 @@ internal sealed class Av1FrameState
     internal readonly byte[][] LrSgrSet = new byte[3][];
     internal readonly sbyte[][] LrSgrXqd = new sbyte[3][]; // 2 per unit
 
-    internal Av1FrameState(Av1SequenceHeader seq, Av1FrameHeader fh)
+    /// <summary>The session pool the arrays came from (null for a one-shot still): <see cref="Recycle"/> returns them.</summary>
+    private readonly Av1PlanePool? _pool;
+
+    private T[] New<T>(int length) where T : unmanaged => _pool is null ? new T[length] : _pool.Rent<T>(length, clear: true);
+
+    /// <summary>Hands the per-MI arrays back to the session pool once the frame is finished and saved.</summary>
+    internal void Recycle()
     {
+        if (_pool is null)
+            return;
+        foreach (Array? a in (Array?[])[MiSizes, YModes, UvModes, Skips, SkipModes, CompGroupIdxs, CompoundIdxs, InterpFilters,
+                     SegmentIds, InterTxSizes, IsInters, RefFrames, Mvs, DeltaLfs, TxTypes, PaletteSizesY, PaletteSizesUv,
+                     PaletteColorsY, PaletteColorsUv, CdefIdx])
+            _pool.Return(a);
+        foreach (var a in LoopfilterTxSizes)
+            _pool.Return(a);
+    }
+
+    internal Av1FrameState(Av1SequenceHeader seq, Av1FrameHeader fh, Av1PlanePool? pool = null)
+    {
+        _pool = pool;
         MiRows = fh.MiRows;
         MiCols = fh.MiCols;
         NumPlanes = seq.NumPlanes;
@@ -63,28 +82,28 @@ internal sealed class Av1FrameState
         SubY = seq.SubsamplingY;
 
         int miCount = MiRows * MiCols;
-        MiSizes = new byte[miCount];
-        YModes = new byte[miCount];
-        UvModes = new byte[miCount];
-        Skips = new byte[miCount];
-        SkipModes = new byte[miCount];
-        CompGroupIdxs = new byte[miCount];
-        CompoundIdxs = new byte[miCount];
-        InterpFilters = new byte[miCount * 2];
-        SegmentIds = new byte[miCount];
-        InterTxSizes = new byte[miCount];
-        IsInters = new byte[miCount];
-        RefFrames = new sbyte[miCount * 2];
+        MiSizes = New<byte>(miCount);
+        YModes = New<byte>(miCount);
+        UvModes = New<byte>(miCount);
+        Skips = New<byte>(miCount);
+        SkipModes = New<byte>(miCount);
+        CompGroupIdxs = New<byte>(miCount);
+        CompoundIdxs = New<byte>(miCount);
+        InterpFilters = New<byte>(miCount * 2);
+        SegmentIds = New<byte>(miCount);
+        InterTxSizes = New<byte>(miCount);
+        IsInters = New<byte>(miCount);
+        RefFrames = New<sbyte>(miCount * 2);
         Array.Fill(RefFrames, (sbyte)Av1Constants.NoneFrame);
-        Mvs = new short[miCount * 4];
-        DeltaLfs = fh.DeltaLfPresent ? new sbyte[miCount * 4] : [];
-        TxTypes = new byte[miCount];
+        Mvs = New<short>(miCount * 4);
+        DeltaLfs = fh.DeltaLfPresent ? New<sbyte>(miCount * 4) : [];
+        TxTypes = New<byte>(miCount);
         if (fh.AllowScreenContentTools)
         {
-            PaletteSizesY = new byte[miCount];
-            PaletteSizesUv = new byte[miCount];
-            PaletteColorsY = new ushort[miCount * 8];
-            PaletteColorsUv = new ushort[miCount * 8];
+            PaletteSizesY = New<byte>(miCount);
+            PaletteSizesUv = New<byte>(miCount);
+            PaletteColorsY = New<ushort>(miCount * 8);
+            PaletteColorsUv = New<ushort>(miCount * 8);
         }
 
         LoopfilterTxSizes = new byte[NumPlanes][];
@@ -96,12 +115,12 @@ internal sealed class Av1FrameState
             int cols = (MiCols + sx) >> sx;
             int rows = (MiRows + sy) >> sy;
             LfTxCols[p] = cols;
-            LoopfilterTxSizes[p] = new byte[rows * cols];
+            LoopfilterTxSizes[p] = New<byte>(rows * cols);
         }
 
         CdefCols = (MiCols + 15) >> 4;
         CdefRows = (MiRows + 15) >> 4;
-        CdefIdx = new sbyte[CdefRows * CdefCols];
+        CdefIdx = New<sbyte>(CdefRows * CdefCols);
         Array.Fill(CdefIdx, (sbyte)-1);
 
         if (fh.UsesLr)

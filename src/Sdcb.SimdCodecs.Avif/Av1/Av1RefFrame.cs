@@ -53,6 +53,13 @@ internal sealed class Av1DecoderSession
     /// </summary>
     internal bool OneShot { get; init; }
 
+    /// <summary>The plane pool of a multi-frame session (null for a one-shot still, whose output owns its planes).</summary>
+    internal Av1PlanePool? PlanePool => OneShot ? null : _planePool ??= new Av1PlanePool();
+    private Av1PlanePool? _planePool;
+
+    /// <summary>The picture the last <see cref="DecodeTemporalUnit"/> returned: the caller may read it until the next call.</summary>
+    private Av1Picture? _shown;
+
     private static Av1RefFrame[] CreateSlots()
     {
         var arr = new Av1RefFrame[Av1Constants.NumRefFrames];
@@ -64,7 +71,10 @@ internal sealed class Av1DecoderSession
     internal void Reset()
     {
         for (int i = 0; i < RefFrames.Length; i++)
+        {
+            RefFrames[i].Picture?.Release();
             RefFrames[i] = new Av1RefFrame();
+        }
         CurrentFrameId = 0;
     }
 
@@ -86,6 +96,20 @@ internal sealed class Av1DecoderSession
     /// the last shown picture (after film grain if enabled). Hidden frames update <see cref="RefFrames"/>.
     /// </summary>
     internal Av1Picture DecodeTemporalUnit(ReadOnlySpan<byte> payload, int maxOperatingPointSpatialId = -1)
+    {
+        // The previous output is no longer the caller's; its planes return to the pool unless a slot still holds it.
+        _shown?.Release();
+        _shown = null;
+        var result = DecodeTemporalUnitCore(payload, maxOperatingPointSpatialId);
+        result.Retain();
+        _shown = result;
+        return result;
+    }
+
+    private Av1Picture NewPicture(Av1SequenceHeader seq, Av1FrameHeader fh) =>
+        PlanePool is { } pool ? new Av1Picture(seq, fh, pool) : new Av1Picture(seq, fh, pooled: fh.RefreshFrameFlags == 0);
+
+    private Av1Picture DecodeTemporalUnitCore(ReadOnlySpan<byte> payload, int maxOperatingPointSpatialId)
     {
         var obus = Av1ObuParser.ParseAll(payload);
         Av1Picture? lastShown = null;
@@ -131,8 +155,8 @@ internal sealed class Av1DecoderSession
                         fh = null; pic = null; state = null; tileDecoder = null; savedUpdateCdf = null;
                         break;
                     }
-                    pic = new Av1Picture(SequenceHeader, fh, pooled: fh.RefreshFrameFlags == 0);
-                    state = new Av1FrameState(SequenceHeader, fh);
+                    pic = NewPicture(SequenceHeader, fh);
+                    state = new Av1FrameState(SequenceHeader, fh, PlanePool);
                     tileDecoder = null;
                     savedUpdateCdf = null;
                     decodedTiles = 0;
@@ -148,6 +172,7 @@ internal sealed class Av1DecoderSession
                     if (AvifDiagnostics.Timers) AvifDiagnostics.Add(AvifTimer.Tiles, tt);
                     if (decodedTiles >= fh.TileCols * fh.TileRows)
                     {
+                        tileDecoder?.ReturnScratch();
                         var shown = FinishDecodedFrame(SequenceHeader, fh, pic, state, savedUpdateCdf);
                         if (shown is not null)
                             lastShown = shown;
@@ -185,13 +210,14 @@ internal sealed class Av1DecoderSession
         br.ByteAlign();
         int headerBytes = br.BytePosition;
 
-        var pic = new Av1Picture(seq, fh, pooled: fh.RefreshFrameFlags == 0);
-        var state = new Av1FrameState(seq, fh);
+        var pic = NewPicture(seq, fh);
+        var state = new Av1FrameState(seq, fh, PlanePool);
         Av1TileDecoder? tileDecoder = null;
         Av1CdfState? savedUpdateCdf = null;
 
         long tt = AvifDiagnostics.Timers ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         Av1FrameDecoder.DecodeTileGroup(obuPayload[headerBytes..], seq, fh, pic, state, this, ref tileDecoder, ref savedUpdateCdf);
+        tileDecoder?.ReturnScratch();
         if (AvifDiagnostics.Timers) AvifDiagnostics.Add(AvifTimer.Tiles, tt);
         return FinishDecodedFrame(seq, fh, pic, state, savedUpdateCdf);
     }
@@ -208,7 +234,12 @@ internal sealed class Av1DecoderSession
             for (int i = 0; i < Av1Constants.NumRefFrames; i++)
             {
                 if (((fh.RefreshFrameFlags >> i) & 1) != 0 && i != fh.FrameToShowMapIdx)
+                {
+                    var old = RefFrames[i].Picture;
                     RefFrames[i] = CloneSlotMetadata(slot);
+                    slot.Picture.Retain();
+                    old?.Release();
+                }
             }
         }
 
@@ -248,6 +279,20 @@ internal sealed class Av1DecoderSession
             UpdateReferenceFrames(seq, fh, pic, state, savedUpdateCdf);
         }
 
+        // The frame's block metadata, motion field and previous segment map are spent: back to the session pool.
+        if (PlanePool is { } pool)
+        {
+            state.Recycle();
+            if (fh.MotionFieldMvs is { } mfmv)
+            {
+                foreach (var a in mfmv)
+                    pool.Return(a);
+                fh.MotionFieldMvs = null;
+            }
+            pool.Return(fh.PrevSegmentIds);
+            fh.PrevSegmentIds = [];
+        }
+
         if (!fh.ShowFrame)
             return null;
 
@@ -271,8 +316,9 @@ internal sealed class Av1DecoderSession
     {
         // §7.19 Motion field motion vector storage process
         int miCount = fh.MiRows * fh.MiCols;
-        var mfRefFrames = new sbyte[miCount];
-        var mfMvs = new short[miCount * 2];
+        var pool = pic.Pool;
+        var mfRefFrames = pool?.Rent<sbyte>(miCount, clear: false) ?? new sbyte[miCount];
+        var mfMvs = pool?.Rent<short>(miCount * 2, clear: true) ?? new short[miCount * 2];
         Array.Fill(mfRefFrames, (sbyte)Av1Constants.NoneFrame);
 
         for (int row = 0; row < fh.MiRows; row++)
@@ -308,7 +354,10 @@ internal sealed class Av1DecoderSession
             ? savedUpdateCdf
             : fh.InitialCdfs;
 
-        var savedSegIds = (byte[])state.SegmentIds.Clone();
+        var savedSegIds = pool?.Rent<byte>(state.SegmentIds.Length, clear: false) ?? new byte[state.SegmentIds.Length];
+        state.SegmentIds.CopyTo(savedSegIds, 0);
+        if (pool is not null)
+            pic.Saved = [mfRefFrames, mfMvs, savedSegIds];
         var savedOrderHints = (int[])fh.OrderHints.Clone();
         var savedGm = (int[,])fh.GmParams.Clone();
         var savedLfRef = (int[])fh.LoopFilterRefDeltas.Clone();
@@ -351,6 +400,8 @@ internal sealed class Av1DecoderSession
                 SavedFeatureEnabled = savedFeatEn,
                 SavedFeatureData = savedFeatData,
             };
+            pic.Retain();
+            RefFrames[i].Picture?.Release();
             RefFrames[i] = slot;
         }
     }

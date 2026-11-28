@@ -167,7 +167,7 @@ internal static class Av1FrameDecoder
                             Volatile.Write(ref capturedCdf, localCdf);
                         return worker;
                     },
-                    _ => { });
+                    worker => worker.ReturnScratch());
             }
             catch (AggregateException ex)
             {
@@ -316,6 +316,10 @@ internal static class Av1FrameDecoder
                     Abort();
                     throw;
                 }
+                finally
+                {
+                    decoder.ReturnScratch();
+                }
             });
         }
         catch (AggregateException ex)
@@ -401,24 +405,27 @@ internal static class Av1FrameDecoder
                 // Swap the rented finalPlanes into pic.Planes and return the previous planes if pooled. A picture a
                 // reference slot keeps must not hand its planes back to the pool on Dispose (pooledOutput false):
                 // they are then just left to the GC.
+                // A session-pooled picture keeps its pool: the old planes go back to it.
                 ushort[][] oldPlanes = pic.Planes;
                 bool oldPooled = pic.PlanesPooled;
-                pic.TakePlanes(finalPlanes, pooled: pooledOutput);
+                pic.TakePlanes(finalPlanes, pooled: pic.Pool is null && pooledOutput);
 
                 if (ReferenceEquals(finalPlanes, rentedFinal)) rentedFinal = null;
                 else if (ReferenceEquals(finalPlanes, rentedUpCdef)) rentedUpCdef = null;
                 else if (ReferenceEquals(finalPlanes, rentedCdef)) rentedCdef = null;
 
-                if (oldPooled)
+                if (pic.Pool is not null)
+                    pic.Pool.Return(oldPlanes);
+                else if (oldPooled)
                     ReturnPlanes(oldPlanes);
             }
         }
         finally
         {
-            if (rentedFinal is not null) ReturnPlanes(rentedFinal);
-            if (rentedUpDeblock is not null) ReturnPlanes(rentedUpDeblock);
-            if (rentedUpCdef is not null) ReturnPlanes(rentedUpCdef);
-            if (rentedCdef is not null) ReturnPlanes(rentedCdef);
+            if (rentedFinal is not null) ReturnLike(pic, rentedFinal);
+            if (rentedUpDeblock is not null) ReturnLike(pic, rentedUpDeblock);
+            if (rentedUpCdef is not null) ReturnLike(pic, rentedUpCdef);
+            if (rentedCdef is not null) ReturnLike(pic, rentedCdef);
         }
     }
 
@@ -426,8 +433,16 @@ internal static class Av1FrameDecoder
     {
         var arr = new ushort[pic.Planes.Length][];
         for (int p = 0; p < arr.Length; p++)
-            arr[p] = ArrayPool<ushort>.Shared.Rent(pic.PlaneLengths[p]);
+            arr[p] = pic.Pool is { } pool ? pool.Rent<ushort>(pic.PlaneLengths[p], clear: false) : ArrayPool<ushort>.Shared.Rent(pic.PlaneLengths[p]);
         return arr;
+    }
+
+    private static void ReturnLike(Av1Picture pic, ushort[][] planes)
+    {
+        if (pic.Pool is { } pool)
+            pool.Return(planes);
+        else
+            ReturnPlanes(planes);
     }
 
     internal static void ReturnPlanes(ushort[][] planes)

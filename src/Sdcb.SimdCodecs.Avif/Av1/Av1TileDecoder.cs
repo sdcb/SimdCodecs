@@ -145,6 +145,9 @@ internal sealed class Av1TileDecoder
     private readonly int[] _warpCandList = new int[Av1Constants.LeastSquaresSamplesMax * 4];
     private int _numWarpSamples, _numWarpSamplesScanned;
 
+    /// <summary>Gives the pooled scratch back once the decoder's work for the frame is done.</summary>
+    internal void ReturnScratch() => _interPred.ReturnScratch();
+
     internal Av1TileDecoder(Av1SequenceHeader seq, Av1FrameHeader fh, Av1Picture pic, Av1FrameState st, Av1DecoderSession session)
     {
         _seq = seq;

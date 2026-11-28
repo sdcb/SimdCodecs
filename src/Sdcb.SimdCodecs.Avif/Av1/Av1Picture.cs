@@ -26,7 +26,18 @@ internal sealed class Av1Picture : IDisposable
     internal ushort[][] Planes { get; private set; }
     internal bool PlanesPooled { get; private set; }
 
-    internal Av1Picture(Av1SequenceHeader seq, Av1FrameHeader fh, bool pooled = true)
+    /// <summary>
+    /// The session pool the planes came from, when the picture belongs to a multi-frame session: its planes go back
+    /// to the pool when the last holder (a reference slot, or the session's displayed output) lets go of it.
+    /// </summary>
+    internal Av1PlanePool? Pool { get; }
+    private int _holders;
+
+    internal Av1Picture(Av1SequenceHeader seq, Av1FrameHeader fh, Av1PlanePool pool) : this(seq, fh, pooled: false, pool) { }
+
+    internal Av1Picture(Av1SequenceHeader seq, Av1FrameHeader fh, bool pooled = true) : this(seq, fh, pooled, null) { }
+
+    private Av1Picture(Av1SequenceHeader seq, Av1FrameHeader fh, bool pooled, Av1PlanePool? pool)
     {
         Width = fh.UpscaledWidth;
         Height = fh.FrameHeight;
@@ -46,6 +57,7 @@ internal sealed class Av1Picture : IDisposable
         PlaneLengths = new int[numPlanes];
         Planes = new ushort[numPlanes][];
         PlanesPooled = pooled;
+        Pool = pool;
 
         int sbPx = seq.Use128x128Superblock ? 128 : 64;
         int miWidthPx = Math.Max(((fh.MiCols * 4) + sbPx - 1) & ~(sbPx - 1), fh.UpscaledWidth);
@@ -61,7 +73,13 @@ internal sealed class Av1Picture : IDisposable
             PlaneStrides[p] = stride;
             PlaneHeights[p] = height;
             PlaneLengths[p] = len;
-            if (pooled)
+            if (pool is not null)
+            {
+                // Coded samples are all written by reconstruction; the padding past them is read by the post filters'
+                // edge handling, so it starts at zero as a new array would.
+                Planes[p] = pool.Rent<ushort>(len, clear: true);
+            }
+            else if (pooled)
             {
                 var buf = ArrayPool<ushort>.Shared.Rent(len);
                 // Clear only what is needed? No, tile decoding writes every coded pixel; clear padding to keep deterministic edges.
@@ -83,6 +101,37 @@ internal sealed class Av1Picture : IDisposable
 
     internal int OutputPlaneWidth(int plane) => plane == 0 ? Width : (Width + SubsamplingX) >> SubsamplingX;
     internal int OutputPlaneHeight(int plane) => plane == 0 ? Height : (Height + SubsamplingY) >> SubsamplingY;
+
+    /// <summary>One more holder (a reference slot or the displayed output) of a session-pooled picture.</summary>
+    internal void Retain()
+    {
+        if (Pool is not null)
+            _holders++;
+    }
+
+    /// <summary>
+    /// A holder lets go; the last one hands the planes back to the session pool. Planes are emptied, so a stray reader
+    /// fails on an index check rather than reading a recycled frame.
+    /// </summary>
+    internal void Release()
+    {
+        if (Pool is not null && --_holders == 0)
+        {
+            Pool.Return(Planes);
+            if (Saved is not null)
+            {
+                foreach (var a in Saved)
+                    Pool.Return(a);
+                Saved = null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Arrays a reference slot saved with this picture (motion field, segment map): every slot that holds the picture
+    /// holds these too, so they go back to the pool with the planes.
+    /// </summary>
+    internal Array[]? Saved { get; set; }
 
     internal Av1Picture Clone()
     {
@@ -119,7 +168,8 @@ internal sealed class Av1Picture : IDisposable
         PlaneLengths = (int[])src.PlaneLengths.Clone();
         Planes = new ushort[src.Planes.Length][];
         PlanesPooled = false;
+        Pool = src.Pool;
         for (int p = 0; p < Planes.Length; p++)
-            Planes[p] = new ushort[src.PlaneLengths[p]];
+            Planes[p] = Pool is not null ? Pool.Rent<ushort>(src.PlaneLengths[p], clear: false) : new ushort[src.PlaneLengths[p]];
     }
 }

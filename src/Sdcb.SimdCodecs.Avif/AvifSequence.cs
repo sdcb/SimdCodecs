@@ -685,6 +685,13 @@ internal sealed class AvifSequenceDecoder
             }
         }
 
+        // The pictures of the last call go back to the sessions' pools as decoding moves on; forget them first, so a
+        // decode that fails part-way leaves nothing behind that points at recycled planes.
+        _lastIndex = -1;
+        _lastPrimary = null;
+        _lastAlpha = null;
+        _lastPlanes = null;
+
         Av1Picture? primaryPic = null;
         Av1Picture? alphaPic = null;
         for (int i = startFrom; i <= index; i++)
