@@ -29,6 +29,7 @@ dotnet run --project benchmarks/Sdcb.SimdCodecs.Avif.Benchmarks -c Release -- me
 
 ## Results
 
+- [2026-11-29, Ryzen 7 5800X, M4 8-bit round: byte planes, 16-bit-lane kernels](results/2026-11-29-amd-ryzen-7-5800x-m4-lowbd.md): 8-bit content in byte planes, deblocking in 16-bit lanes two segments per call, 8x8 / 16x16 transforms of 8-bit content in 16-bit lanes with fused dequantization, AVX2 colour rows; `ab --stage`; A/B, refreshed tables, peak memory, ablation.
 - [2026-11-29, Ryzen 7 5800X, M4 second entropy round, records and LR memory](results/2026-11-29-amd-ryzen-7-5800x-m4-parse2.md): coefficient loop per class and stride with packed level bytes and vector CDF updates, in-place loop restoration, chunked varint parse-ahead records, 8-row transform rounding; dropped multiply-add inter kernels; cumulative and per-commit A/B, refreshed tables, peak memory, ablation.
 - [2026-11-29, Ryzen 7 5800X, M4 entropy and animation round](results/2026-11-29-amd-ryzen-7-5800x-m4-entropy.md): coefficient loops with the decoder in registers, deblocking edge logic, inter and CDEF edge blocks, animation buffer pooling; cumulative and per-commit A/B, refreshed tables, peak memory, ablation.
 - [2026-11-28, Ryzen 7 5800X, M4 kernels round](results/2026-11-28-amd-ryzen-7-5800x-m4-kernels.md): deblocking, dequantization, 12-bit transform, loop restoration, warp, Paeth / CfL and colour kernels; cumulative and per-commit A/B, refreshed tables, ablation.
