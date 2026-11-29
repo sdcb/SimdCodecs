@@ -346,7 +346,7 @@ internal static class Av1FrameDecoder
     {
         AvifAblation ablation = AvifDiagnostics.Ablation;
 
-        // 1. Deblocking loop filter (in-place on pic.Planes at coded FrameWidth)
+        // 1. Deblocking loop filter (in place on the picture's planes at coded FrameWidth)
         if ((ablation & AvifAblation.SkipLoopFilter) == 0)
             Av1LoopFilter.Apply(seq, fh, pic, state);
 
@@ -355,12 +355,12 @@ internal static class Av1FrameDecoder
         bool runSuperres = fh.UseSuperres && fh.UpscaledWidth > fh.FrameWidth && (ablation & AvifAblation.SkipSuperres) == 0;
         bool runLr = fh.UsesLr && (ablation & AvifAblation.SkipLoopRestoration) == 0;
 
-        ushort[][] deblockPlanes = pic.Planes;
-        ushort[][] cdefPlanes = deblockPlanes;
-        ushort[][]? rentedCdef = null;
-        ushort[][]? rentedUpCdef = null;
-        ushort[][]? rentedUpDeblock = null;
-        ushort[][]? rentedFinal = null;
+        Array deblockPlanes = pic.RawPlanes; // byte[][] or ushort[][], as the picture stores them
+        Array cdefPlanes = deblockPlanes;
+        Array? rentedCdef = null;
+        Array? rentedUpCdef = null;
+        Array? rentedUpDeblock = null;
+        Array? rentedFinal = null;
 
         try
         {
@@ -372,8 +372,8 @@ internal static class Av1FrameDecoder
             }
 
             // 3. Superres horizontal upscaling (§7.16): upscales CDEF output (and deblock output if LR needs it)
-            ushort[][] upDeblock = deblockPlanes;
-            ushort[][] upCdef = cdefPlanes;
+            Array upDeblock = deblockPlanes;
+            Array upCdef = cdefPlanes;
             if (runSuperres)
             {
                 rentedUpCdef = RentLike(pic);
@@ -392,7 +392,7 @@ internal static class Av1FrameDecoder
             }
 
             // 4. Loop Restoration (§7.17) at UpscaledWidth
-            ushort[][] finalPlanes = upCdef;
+            Array finalPlanes = upCdef;
             if (runLr)
             {
                 // In place over the CDEF output when the deblocked frame is apart (the restoration reads it beyond
@@ -409,13 +409,13 @@ internal static class Av1FrameDecoder
                 Av1LoopRestoration.Apply(seq, fh, pic, state, upDeblock, upCdef, finalPlanes);
             }
 
-            if (!ReferenceEquals(finalPlanes, pic.Planes))
+            if (!ReferenceEquals(finalPlanes, pic.RawPlanes))
             {
-                // Swap the rented finalPlanes into pic.Planes and return the previous planes if pooled. A picture a
+                // Swap the rented finalPlanes into the picture and return the previous planes if pooled. A picture a
                 // reference slot keeps must not hand its planes back to the pool on Dispose (pooledOutput false):
                 // they are then just left to the GC.
                 // A session-pooled picture keeps its pool: the old planes go back to it.
-                ushort[][] oldPlanes = pic.Planes;
+                Array oldPlanes = pic.RawPlanes;
                 bool oldPooled = pic.PlanesPooled;
                 pic.TakePlanes(finalPlanes, pooled: pic.Pool is null && pooledOutput);
 
@@ -438,9 +438,9 @@ internal static class Av1FrameDecoder
         }
     }
 
-    private static ushort[][] RentLike(Av1Picture pic) => (ushort[][])pic.RentPlanesLike();
+    private static Array RentLike(Av1Picture pic) => pic.RentPlanesLike();
 
-    private static void ReturnLike(Av1Picture pic, ushort[][] planes) => pic.ReturnPlanesLike(planes);
+    private static void ReturnLike(Av1Picture pic, Array planes) => pic.ReturnPlanesLike(planes);
 
-    internal static void ReturnPlanes(ushort[][] planes) => Av1Picture.ReturnShared(planes);
+    internal static void ReturnPlanes(Array planes) => Av1Picture.ReturnShared(planes);
 }

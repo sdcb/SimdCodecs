@@ -43,7 +43,7 @@ internal sealed class Av1TileDecoder
     private readonly Av1Picture _pic;
     private readonly Av1FrameState _st;
     private readonly Av1DecoderSession _session;
-    private readonly Av1InterPredict<ushort> _interPred;
+    private readonly Av1PixelOps _px;
     private readonly Av1CdfState _cdf = new();
 
     private int _miRowStart, _miRowEnd, _miColStart, _miColEnd;
@@ -137,7 +137,7 @@ internal sealed class Av1TileDecoder
     private int _numWarpSamples, _numWarpSamplesScanned;
 
     /// <summary>Gives the pooled scratch back once the decoder's work for the frame is done.</summary>
-    internal void ReturnScratch() => _interPred.ReturnScratch();
+    internal void ReturnScratch() => _px.ReturnScratch();
 
     internal Av1TileDecoder(Av1SequenceHeader seq, Av1FrameHeader fh, Av1Picture pic, Av1FrameState st, Av1DecoderSession session)
     {
@@ -146,7 +146,7 @@ internal sealed class Av1TileDecoder
         _pic = pic;
         _st = st;
         _session = session;
-        _interPred = new Av1InterPredict<ushort>(seq, fh, pic, st, session);
+        _px = Av1PixelOps.Create(seq, fh, pic, st, session);
 
         int numPlanes = seq.NumPlanes;
         _aboveLevelContext = new byte[numPlanes][];
@@ -1332,7 +1332,7 @@ internal sealed class Av1TileDecoder
                 {
                     ReadOnlySpan<int> pal = plane == 0 ? _curPalY : plane == 1 ? _curPalU : _curPalV;
                     byte[] cmap = plane == 0 ? _colorMapY : _colorMapUv;
-                    Av1IntraPred.PredictPalette(_pic.Planes[plane], _pic.PlaneStrides[plane], startX, startY, x, y, txSz, pal, cmap, 64);
+                    _px.PredictPalette(plane, startX, startY, x, y, txSz, pal, cmap, 64);
                 }
                 else
                 {
@@ -1349,12 +1349,10 @@ internal sealed class Av1TileDecoder
                     bool haveAboveRight = bd[bdY * BdStride + (bdX + stepX + 1)];
                     bool haveBelowLeft = bd[(bdY + stepY + 1) * BdStride + bdX];
 
-                    Av1IntraPred.PredictIntra(
-                        _pic.Planes[plane],
-                        _pic.PlaneStrides[plane],
+                    _px.PredictIntra(
+                        plane,
                         _seq.BitDepth,
                         _seq.EnableIntraEdgeFilter,
-                        plane,
                         startX,
                         startY,
                         haveLeft,
@@ -1373,9 +1371,8 @@ internal sealed class Av1TileDecoder
 
                     if (isCfl)
                     {
-                        Av1IntraPred.PredictChromaFromLuma(
-                            _pic.Planes[0], _pic.PlaneStrides[0],
-                            _pic.Planes[plane], _pic.PlaneStrides[plane],
+                        _px.PredictChromaFromLuma(
+                            plane,
                             _seq.BitDepth, _seq.SubsamplingX, _seq.SubsamplingY,
                             startX, startY, txSz, plane == 1 ? _cflAlphaU : _cflAlphaV,
                             _maxLumaW, _maxLumaH);
@@ -1407,11 +1404,10 @@ internal sealed class Av1TileDecoder
             }
             if (eob > 0 && _mode != Av1TileMode.Parse && (AvifDiagnostics.Ablation & AvifAblation.SkipTransform) == 0)
             {
-                Av1Transform.Reconstruct(
+                _px.Reconstruct(
                     _fh, _seq.BitDepth, plane, _segmentId, _currentQIndex,
                     txSz, _planeTxType, _quant, eob,
-                    _pic.Planes[plane], _pic.PlaneStrides[plane], startX, startY,
-                    _dequant, _residual);
+                    startX, startY, _dequant, _residual);
             }
         }
 
@@ -3852,7 +3848,7 @@ internal sealed class Av1TileDecoder
         }
 
         FindWarpSamples();
-        if (_fh.ForceIntegerMv || _numWarpSamples == 0 || !_fh.AllowWarpedMotion || _interPred.IsScaled(_refFrame0))
+        if (_fh.ForceIntegerMv || _numWarpSamples == 0 || !_fh.AllowWarpedMotion || _px.IsScaled(_refFrame0))
         {
             int useObmc = sym.ReadSymbol(_cdf.UseObmc.AsSpan(_miSize * 3, 3));
             _motionMode = useObmc != 0 ? Av1Constants.MotionObmc : Av1Constants.MotionSimple;
@@ -4146,12 +4142,10 @@ internal sealed class Av1TileDecoder
                 int maxX = ((_fh.MiCols * 4) >> subX) - 1;
                 int maxY = ((_fh.MiRows * 4) >> subY) - 1;
 
-                Av1IntraPred.PredictIntra(
-                    _pic.Planes[plane],
-                    _pic.PlaneStrides[plane],
+                _px.PredictIntra(
+                    plane,
                     _seq.BitDepth,
                     _seq.EnableIntraEdgeFilter,
-                    plane,
                     baseX,
                     baseY,
                     plane == 0 ? _availL : _availLChroma,
@@ -4196,7 +4190,7 @@ internal sealed class Av1TileDecoder
                 int cx = 0;
                 for (int x = 0; x < num4x4W * 4; x += predW)
                 {
-                    _interPred.PredictInter(
+                    _px.PredictInter(
                         plane, baseX + x, baseY + y, predW, predH,
                         candRow + ry, candCol + cx,
                         _miRow, _miCol, _miSize, _yMode,

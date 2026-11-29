@@ -29,8 +29,11 @@ internal sealed class Av1Picture : IDisposable
     /// </summary>
     private Array _planes;
 
-    /// <summary>Whether 8-bit sequences store byte planes; ushort planes for every bit depth when false.</summary>
-    internal static bool BytePlanesEnabled = false;
+    /// <summary>
+    /// Whether 8-bit sequences store byte planes (the default); ushort planes for every bit depth when false, which
+    /// <c>AVIF_BYTE_PLANES=0</c> selects for comparisons. The output is the same either way.
+    /// </summary>
+    internal static bool BytePlanesEnabled = Environment.GetEnvironmentVariable("AVIF_BYTE_PLANES") != "0";
 
     /// <summary>Whether the planes hold bytes (8-bit sequence) rather than ushorts.</summary>
     internal bool BytePlanes => _planes is byte[][];
@@ -40,9 +43,6 @@ internal sealed class Av1Picture : IDisposable
 
     /// <summary>The planes, every element an array of samples (byte[] or ushort[]).</summary>
     internal Array[] RawPlanes => (Array[])_planes;
-
-    /// <summary>The planes of a ushort picture (a byte picture throws).</summary>
-    internal ushort[][] Planes => (ushort[][])_planes;
 
     internal int PlaneCount => ((Array[])_planes).Length;
 
