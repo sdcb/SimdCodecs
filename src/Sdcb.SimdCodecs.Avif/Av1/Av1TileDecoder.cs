@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
 namespace Sdcb.SimdCodecs.Avif.Av1;
 
 /// <summary>
@@ -1597,8 +1600,6 @@ internal sealed class Av1TileDecoder
                 int lvStride = adjW + 4;
                 byte[] lv = _levels;
                 lv.AsSpan(0, (adjH + 4) * lvStride).Clear();
-                byte[] ctxOffTable = CoeffBaseCtxOffset;
-                int txSzCtxTableOff = txSz * 25;
                 int posMask = adjW - 1;
 
                 // EOB coefficient (c = eob - 1)
@@ -1631,129 +1632,20 @@ internal sealed class Av1TileDecoder
                     lv[row * lvStride + col] = (byte)(level > 15 ? 15 : level);
                 }
 
-                // Remaining coefficients c = eob - 2 .. 0 (branchless zero-padded _levels neighbor lookup!)
+                // The coefficient loops run in methods of their own: inside this large method the JIT ran out of inlining
+                // budget and kept the symbol decoder's state in memory, so every symbol stored and reloaded it on the
+                // serial chain. There the decoder is a local copy whose fields stay in registers.
+                uint[] info = GetCoeffInfo(txSz, txClass, scan);
+                int lvLength = (adjH + 4) * lvStride;
+                if (eob > info.Length || info.Length > quant.Length || lvLength > lv.Length
+                    || (cbBaseOff + 42) * 5 > _cdf.CoeffBase.Length || (brBaseOff + 21) * 5 > _cdf.CoeffBr.Length)
+                    throw new InvalidDataException("AV1 coefficient block exceeds the decoder's buffers.");
+                int step = txClass == Av1Constants.TxClassVert ? lvStride : 1;
                 if (txClass == Av1Constants.TxClass2D)
-                {
-                    for (int c = eob - 2; c >= 0; c--)
-                    {
-                        int pos = scan[c];
-                        int row = pos >> bwl;
-                        int col = pos & posMask;
-                        int o = row * lvStride + col;
-
-                        int v0 = lv[o + 1];
-                        int v1 = lv[o + lvStride];
-                        int v2 = lv[o + lvStride + 1];
-                        int v3 = lv[o + 2];
-                        int v4 = lv[o + 2 * lvStride];
-                        int mag = (v0 > 3 ? 3 : v0) + (v1 > 3 ? 3 : v1) + (v2 > 3 ? 3 : v2) + (v3 > 3 ? 3 : v3) + (v4 > 3 ? 3 : v4);
-                        int ctx = (mag + 1) >> 1;
-                        if (ctx > 4) ctx = 4;
-                        int baseCtx = pos == 0
-                            ? 0
-                            : ctx + ctxOffTable[txSzCtxTableOff + (row > 4 ? 4 : row) * 5 + (col > 4 ? 4 : col)];
-
-                        int level = sym.ReadSymbol4(_cdf.CoeffBase.AsSpan((cbBaseOff + baseCtx) * 5, 5));
-                        if (level > 2)
-                        {
-                            int brMag = (v0 + v1 + v2 + 1) >> 1;
-                            if (brMag > 6) brMag = 6;
-                            int brCtx = brMag + (pos == 0 ? 0 : (row < 2 && col < 2) ? 7 : 14);
-                            Span<ushort> brCdf = _cdf.CoeffBr.AsSpan((brBaseOff + brCtx) * 5, 5);
-                            for (int idx = 0; idx < 4; idx++)
-                            {
-                                int br = sym.ReadSymbol4(brCdf);
-                                level += br;
-                                if (br < 3) break;
-                            }
-                        }
-                        if (level != 0)
-                        {
-                            quant[pos] = level;
-                            lv[o] = (byte)(level > 15 ? 15 : level);
-                        }
-                    }
-                }
+                    DecodeBaseLevels(ref sym, eob, info, lvStride, lvStride + 1, 2, 2 * lvStride, quant, lv, _cdf.CoeffBase, cbBaseOff, _cdf.CoeffBr, brBaseOff, lvLength);
                 else
-                {
-                    int off3 = txClass == Av1Constants.TxClassHoriz ? 2 : 2 * lvStride;
-                    int off4 = txClass == Av1Constants.TxClassHoriz ? 3 : 3 * lvStride;
-                    int off5 = txClass == Av1Constants.TxClassHoriz ? 4 : 4 * lvStride;
-                    for (int c = eob - 2; c >= 0; c--)
-                    {
-                        int pos = scan[c];
-                        int row = pos >> bwl;
-                        int col = pos & posMask;
-                        int o = row * lvStride + col;
-
-                        int v0 = lv[o + 1];
-                        int v1 = lv[o + lvStride];
-                        int v2 = lv[o + off3];
-                        int v3 = lv[o + off4];
-                        int v4 = lv[o + off5];
-                        int mag = (v0 > 3 ? 3 : v0) + (v1 > 3 ? 3 : v1) + (v2 > 3 ? 3 : v2) + (v3 > 3 ? 3 : v3) + (v4 > 3 ? 3 : v4);
-                        int ctx = (mag + 1) >> 1;
-                        if (ctx > 4) ctx = 4;
-                        int pIdx = txClass == Av1Constants.TxClassVert ? row : col;
-                        int baseCtx = ctx + CoeffBasePosCtxOffset[pIdx > 2 ? 2 : pIdx];
-
-                        int level = sym.ReadSymbol4(_cdf.CoeffBase.AsSpan((cbBaseOff + baseCtx) * 5, 5));
-                        if (level > 2)
-                        {
-                            int brMag = (v0 + v1 + v2 + 1) >> 1;
-                            if (brMag > 6) brMag = 6;
-                            int brCtx = brMag + (pos == 0 ? 0 : (pIdx == 0 ? 7 : 14));
-                            Span<ushort> brCdf = _cdf.CoeffBr.AsSpan((brBaseOff + brCtx) * 5, 5);
-                            for (int idx = 0; idx < 4; idx++)
-                            {
-                                int br = sym.ReadSymbol4(brCdf);
-                                level += br;
-                                if (br < 3) break;
-                            }
-                        }
-                        if (level != 0)
-                        {
-                            quant[pos] = level;
-                            lv[o] = (byte)(level > 15 ? 15 : level);
-                        }
-                    }
-                }
-
-                // Signs & Golomb-Rice
-                for (int c = 0; c < eob; c++)
-                {
-                    int pos = scan[c];
-                    int q = quant[pos];
-                    if (q == 0) continue;
-
-                    int sign = c == 0
-                        ? sym.ReadBoolCdf(_cdf.DcSign.AsSpan((ptype * 3 + GetDcSignCtx(plane, x4, y4, w4, h4)) * 3, 3))
-                        : sym.ReadBool();
-
-                    if (q > 14)
-                    {
-                        int length = 0;
-                        do
-                        {
-                            length++;
-                            if (length > 20)
-                                throw new InvalidDataException("AV1 Golomb coefficient overflow.");
-                        } while (sym.ReadBool() == 0);
-
-                        int xVal = 1;
-                        for (int i = length - 2; i >= 0; i--)
-                            xVal = (xVal << 1) | sym.ReadBool();
-                        q = xVal + 14;
-                    }
-
-                    if (pos == 0)
-                        dcCategory = sign != 0 ? 1 : 2;
-
-                    q &= 0xFFFFF;
-                    culLevel += q;
-                    quant[pos] = sign != 0 ? -q : q;
-                }
-
+                    DecodeBaseLevels(ref sym, eob, info, lvStride, 2 * step, 3 * step, 4 * step, quant, lv, _cdf.CoeffBase, cbBaseOff, _cdf.CoeffBr, brBaseOff, lvLength);
+                culLevel = DecodeSignsAndGolomb(ref sym, eob, scan, plane, ptype, x4, y4, w4, h4, ref dcCategory);
                 culLevel = Math.Min(63, culLevel);
             }
         }
@@ -1771,6 +1663,164 @@ internal sealed class Av1TileDecoder
             _leftDcContext[plane][y4 + i] = dcB;
         }
         return eob;
+    }
+
+    // The coefficient loops below avoid data-dependent branches: the JIT does not turn conditionals inside a loop into
+    // conditional moves, and a neighbour level, a context or a symbol branches the wrong way often. Clamps are table
+    // lookups, the position-dependent context offsets come from a table per transform size, stores are unconditional
+    // (the buffers start zeroed, and a zero store leaves them so), and a level needs no clamp before it goes into
+    // _levels: coeff_base gives at most 3 and four coeff_br symbols at most 12 more.
+
+    /// <summary>min(v, 3) for a level v in [0, 15].</summary>
+    private static ReadOnlySpan<byte> Min3Table => [0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3];
+
+    /// <summary>min((mag + 1) &gt;&gt; 1, 4) for mag in [0, 15] (§8.3.2 get_coeff_base_ctx).</summary>
+    private static ReadOnlySpan<byte> MagCtxTable => [0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4];
+
+    /// <summary>min((sum + 1) &gt;&gt; 1, 6) for a sum of three levels in [0, 45] (the coeff_br magnitude).</summary>
+    private static ReadOnlySpan<byte> BrMagTable =>
+    [
+        0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    ];
+
+    /// <summary>
+    /// Per transform size and class (0: 2D, 1: vertical, 2: horizontal), per scan index c: what the coefficient loop
+    /// needs about scan position c, packed so the loop loads one word: the position pos (bits 0-9), its offset in
+    /// _levels row * (adjW + 4) + col (bits 10-20), the coeff_base context offset (bits 21-26), the coeff_br context
+    /// offset 0, 7 or 14 (bits 27-30), and bit 31 for the 2D DC, whose coeff_base context is 0 whatever the
+    /// neighbours. Built on first use from the scan the class uses; a race builds equal tables.
+    /// </summary>
+    private static readonly uint[]?[] CoeffInfo = new uint[]?[Av1Constants.TxSizesAll * 3];
+
+    private static uint[] GetCoeffInfo(int txSz, int txClass, ushort[] scan)
+    {
+        int cls = txClass == Av1Constants.TxClass2D ? 0 : txClass == Av1Constants.TxClassVert ? 1 : 2;
+        if (CoeffInfo[txSz * 3 + cls] is { } t)
+            return t;
+        int adj = Av1Constants.AdjustedTxSize[txSz];
+        int bwl = Av1Constants.TxWidthLog2[adj];
+        int w = 1 << bwl, h = Av1Constants.TxHeight[adj];
+        int lvStride = w + 4;
+        t = new uint[w * h];
+        for (int c = 0; c < t.Length; c++)
+        {
+            int pos = scan[c];
+            int row = pos >> bwl, col = pos & (w - 1);
+            int ctxOff, brOff;
+            uint dc = 0;
+            if (cls == 0)
+            {
+                ctxOff = pos == 0 ? 0 : CoeffBaseCtxOffset[txSz * 25 + Math.Min(row, 4) * 5 + Math.Min(col, 4)];
+                brOff = pos == 0 ? 0 : row < 2 && col < 2 ? 7 : 14;
+                dc = pos == 0 ? 1u << 31 : 0;
+            }
+            else
+            {
+                int idx = cls == 1 ? row : col;
+                ctxOff = CoeffBasePosCtxOffset[Math.Min(idx, 2)];
+                brOff = pos == 0 ? 0 : idx == 0 ? 7 : 14;
+            }
+            t[c] = (uint)pos | (uint)(row * lvStride + col) << 10 | (uint)ctxOff << 21 | (uint)brOff << 27 | dc;
+        }
+        CoeffInfo[txSz * 3 + cls] = t;
+        return t;
+    }
+
+    /// <summary>
+    /// coeff_base and coeff_br for scan indices eob - 2 .. 0 (§5.11.39) into quant and levels. The neighbours whose
+    /// levels form the context sit at offsets 1, n1, n2, n3, n4 from a position in levels (by class); the first three
+    /// form the coeff_br magnitude. Static, with the decoder state in locals, so the symbol chain stays in registers.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DecodeBaseLevels(ref Av1SymbolDecoder d, int eob, uint[] info, int n1, int n2, int n3, int n4,
+        int[] quant, byte[] levels, ushort[] cbCdf, int cbOff, ushort[] brCdf, int brOff, int lvLength)
+    {
+        // Range proof for the unchecked accesses: c < eob <= info.Length; a position's pos is below info.Length <=
+        // quant.Length and its levels offset o has every neighbour o + max(n1..n4) + 1 below lvLength <= levels.Length
+        // (the callers check both, with lvLength = (adjH + 4) * (adjW + 4)); coeff_base contexts stay below 42 and
+        // coeff_br contexts below 21 entries past cbOff / brOff, which the callers check against the tables.
+        ulong dif = d._dif;
+        int range = d._symbolRange, cnt = d._cnt, bytePos = d._bytePos;
+        bool update = !d._disableCdfUpdate;
+        ref uint inf = ref MemoryMarshal.GetArrayDataReference(info);
+        ref int q = ref MemoryMarshal.GetArrayDataReference(quant);
+        ref byte lv = ref MemoryMarshal.GetArrayDataReference(levels);
+        ref ushort cb = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cbCdf), (nint)(cbOff * 5));
+        ref ushort br = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(brCdf), (nint)(brOff * 5));
+
+        for (int c = eob - 2; c >= 0; c--)
+        {
+            uint e = Unsafe.Add(ref inf, (nint)c);
+            ref byte l = ref Unsafe.Add(ref lv, (nint)((e >> 10) & 2047));
+            int mag = Min3Table[Unsafe.Add(ref l, 1)] + Min3Table[Unsafe.Add(ref l, (nint)n1)] + Min3Table[Unsafe.Add(ref l, (nint)n2)]
+                    + Min3Table[Unsafe.Add(ref l, (nint)n3)] + Min3Table[Unsafe.Add(ref l, (nint)n4)];
+            int baseCtx = (MagCtxTable[mag] + (int)((e >> 21) & 63)) & ~((int)e >> 31);
+            int level = Av1SymbolDecoder.Symbol4(ref d, ref dif, ref range, ref cnt, ref bytePos, update, ref Unsafe.Add(ref cb, (nint)(baseCtx * 5)));
+            if (level > 2)
+            {
+                int brCtx = BrMagTable[Unsafe.Add(ref l, 1) + Unsafe.Add(ref l, (nint)n1) + Unsafe.Add(ref l, (nint)n2)] + (int)((e >> 27) & 15);
+                ref ushort brc = ref Unsafe.Add(ref br, (nint)(brCtx * 5));
+                for (int idx = 0; idx < 4; idx++)
+                {
+                    int b = Av1SymbolDecoder.Symbol4(ref d, ref dif, ref range, ref cnt, ref bytePos, update, ref brc);
+                    level += b;
+                    if (b < 3) break;
+                }
+            }
+            Unsafe.Add(ref q, (nint)(e & 1023)) = level;
+            l = (byte)level;
+        }
+
+        d._dif = dif;
+        d._symbolRange = range;
+        d._cnt = cnt;
+        d._bytePos = bytePos;
+    }
+
+    /// <summary>The signs and Golomb remainders of the nonzero coefficients; returns the summed level (culLevel before its cap).</summary>
+    private int DecodeSignsAndGolomb(ref Av1SymbolDecoder sym, int eob, ushort[] scan, int plane, int ptype, int x4, int y4, int w4, int h4, ref int dcCategory)
+    {
+        var dec = sym;
+        int[] quant = _quant;
+        int culLevel = 0;
+        // Signs & Golomb-Rice
+        for (int c = 0; c < eob; c++)
+        {
+            int pos = scan[c];
+            int q = quant[pos];
+            if (q == 0) continue;
+
+            int sign = c == 0
+                ? dec.ReadBoolCdf(_cdf.DcSign.AsSpan((ptype * 3 + GetDcSignCtx(plane, x4, y4, w4, h4)) * 3, 3))
+                : dec.ReadBool();
+
+            if (q > 14)
+            {
+                int length = 0;
+                do
+                {
+                    length++;
+                    if (length > 20)
+                        throw new InvalidDataException("AV1 Golomb coefficient overflow.");
+                } while (dec.ReadBool() == 0);
+
+                int xVal = 1;
+                for (int i = length - 2; i >= 0; i--)
+                    xVal = (xVal << 1) | dec.ReadBool();
+                q = xVal + 14;
+            }
+
+            if (pos == 0)
+                dcCategory = sign != 0 ? 1 : 2;
+
+            q &= 0xFFFFF;
+            culLevel += q;
+            quant[pos] = sign != 0 ? -q : q;
+        }
+
+        sym = dec;
+        return culLevel;
     }
 
     private int GetAllZeroCtx(int plane, int txSz, int x4, int y4, int w4, int h4)

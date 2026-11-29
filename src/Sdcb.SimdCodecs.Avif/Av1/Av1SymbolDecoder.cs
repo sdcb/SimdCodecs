@@ -10,13 +10,15 @@ namespace Sdcb.SimdCodecs.Avif.Av1;
 /// </summary>
 internal ref struct Av1SymbolDecoder
 {
-    private readonly ReadOnlySpan<byte> _data;
-    private int _bytePos;
-    private ulong _dif;          // Bits [63..48] = 16-bit SymbolValue (< SymbolRange <= 65535); bits [47..48-_cnt] = preloaded inverted bits; below = 0.
-    private int _cnt;            // Number of valid preloaded bits below bit 48 (invariant: >= 16 before every decode).
-    private int _symbolRange;
-    private int _symbolMaxBits;
-    private readonly bool _disableCdfUpdate;
+    internal readonly ReadOnlySpan<byte> _data;
+    // Bytes taken into the window, counting the 0xFF padding read past the end. The bits consumed so far are then
+    // 8 * _bytePos - _cnt (the initial 15-bit SymbolValue included), so SymbolMaxBits of §8.2.2 is
+    // 8 * size - 8 * _bytePos + _cnt and needs no update per symbol.
+    internal int _bytePos;
+    internal ulong _dif;         // Bits [63..48] = 16-bit SymbolValue (< SymbolRange <= 65535); bits [47..48-_cnt] = preloaded inverted bits; below = 0.
+    internal int _cnt;           // Number of valid preloaded bits below bit 48 (invariant: >= 16 before every decode).
+    internal int _symbolRange;
+    internal readonly bool _disableCdfUpdate;
 
     internal Av1SymbolDecoder(ReadOnlySpan<byte> tileBytes, bool disableCdfUpdate)
     {
@@ -25,7 +27,6 @@ internal ref struct Av1SymbolDecoder
 
         int sz = tileBytes.Length;
         _symbolRange = 1 << 15;
-        _symbolMaxBits = 8 * sz - 15;
 
         // Preload first 6 bytes (48 bits) inverted into bits [62..15] (bit 63 = 0 since initial SymbolValue is 15-bit < 32768).
         ulong dif = 0;
@@ -35,15 +36,17 @@ internal ref struct Av1SymbolDecoder
         for (int i = take; i < 6; i++)
             dif |= 0xFFUL << (56 - i * 8);
         _dif = dif >> 1;
-        _bytePos = take;
+        _bytePos = 6;
         _cnt = 33; // 48 - 15 valid preloaded bits in [47..15]; bits [14..0] are 0.
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    // Refill never takes the decoder's address, so a decoder copied into a local stays in registers (the coefficient
+    // loops rely on it): the four-byte path is inline, and the payload's tail goes through a static method that
+    // takes and returns values.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Refill()
     {
-        int rem = _data.Length - _bytePos;
-        if (rem >= 4)
+        if (_bytePos <= _data.Length - 4) // false past the end too: _bytePos then exceeds the length
         {
             uint w = ~BinaryPrimitives.ReadUInt32BigEndian(_data.Slice(_bytePos));
             _dif |= (ulong)w << (16 - _cnt);
@@ -52,13 +55,21 @@ internal ref struct Av1SymbolDecoder
         }
         else
         {
-            while (_cnt < 16)
-            {
-                byte b = _bytePos < _data.Length ? (byte)(~_data[_bytePos++]) : (byte)0xFF;
-                _dif |= (ulong)b << (40 - _cnt);
-                _cnt += 8;
-            }
+            (_dif, _cnt, _bytePos) = RefillTail(_data, _dif, _cnt, _bytePos);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (ulong Dif, int Cnt, int BytePos) RefillTail(ReadOnlySpan<byte> data, ulong dif, int cnt, int bytePos)
+    {
+        while (cnt < 16)
+        {
+            byte b = bytePos < data.Length ? (byte)~data[bytePos] : (byte)0xFF;
+            bytePos++;
+            dif |= (ulong)b << (40 - cnt);
+            cnt += 8;
+        }
+        return (dif, cnt, bytePos);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -68,7 +79,6 @@ internal ref struct Av1SymbolDecoder
         _symbolRange <<= bits;
         _dif <<= bits;
         _cnt -= bits;
-        _symbolMaxBits -= bits;
         if (_cnt < 16)
             Refill();
     }
@@ -177,6 +187,96 @@ internal ref struct Av1SymbolDecoder
                 Unsafe.Add(ref r0, 4) = (ushort)(count + 1);
         }
 
+        return sym;
+    }
+
+    /// <summary>
+    /// <see cref="ReadSymbol4"/> on decoder state held in the caller's locals (dif, range, cnt, bytePos), for a hot loop
+    /// that keeps them in registers; <paramref name="d"/> supplies only the payload on a refill, and gets the state
+    /// back from the caller when the loop ends. Same arithmetic, so the same symbols.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int Symbol4(ref Av1SymbolDecoder d, ref ulong dif, ref int range, ref int cnt, ref int bytePos, bool update, ref ushort r0)
+    {
+        int rangeShift = range >> 8;
+        int val = (int)(dif >> 48);
+        int c0 = r0;
+        int cur0 = ((rangeShift * ((32768 - c0) >> Av1Constants.EcProbShift)) >> (7 - Av1Constants.EcProbShift)) + 3 * Av1Constants.EcMinProb;
+        int sym, prev, cur;
+        if (val >= cur0)
+        {
+            sym = 0;
+            prev = range;
+            cur = cur0;
+        }
+        else
+        {
+            int c1 = Unsafe.Add(ref r0, 1);
+            int cur1 = ((rangeShift * ((32768 - c1) >> Av1Constants.EcProbShift)) >> (7 - Av1Constants.EcProbShift)) + 2 * Av1Constants.EcMinProb;
+            if (val >= cur1)
+            {
+                sym = 1;
+                prev = cur0;
+                cur = cur1;
+            }
+            else
+            {
+                int c2 = Unsafe.Add(ref r0, 2);
+                int cur2 = ((rangeShift * ((32768 - c2) >> Av1Constants.EcProbShift)) >> (7 - Av1Constants.EcProbShift)) + Av1Constants.EcMinProb;
+                if (val >= cur2)
+                {
+                    sym = 2;
+                    prev = cur1;
+                    cur = cur2;
+                }
+                else
+                {
+                    sym = 3;
+                    prev = cur2;
+                    cur = 0;
+                }
+            }
+        }
+
+        int rng = prev - cur;
+        ulong df = dif - ((ulong)cur << 48);
+        int bits = BitOperations.LeadingZeroCount((uint)rng) - 16;
+        range = rng << bits;
+        dif = df << bits;
+        int ct = cnt - bits;
+        if (ct < 16)
+        {
+            ReadOnlySpan<byte> data = d._data;
+            if (bytePos <= data.Length - 4)
+            {
+                uint w = ~BinaryPrimitives.ReadUInt32BigEndian(data.Slice(bytePos));
+                dif |= (ulong)w << (16 - ct);
+                ct += 32;
+                bytePos += 4;
+            }
+            else
+            {
+                (dif, ct, bytePos) = RefillTail(data, dif, ct, bytePos);
+            }
+        }
+        cnt = ct;
+
+        if (update)
+        {
+            int count = Unsafe.Add(ref r0, 4);
+            int rate = 5 + (count >> 4);
+            int a0 = r0;
+            int a1 = Unsafe.Add(ref r0, 1);
+            int a2 = Unsafe.Add(ref r0, 2);
+            int m0 = -sym >> 31, m1 = (1 - sym) >> 31, m2 = (2 - sym) >> 31;
+            int up0 = a0 + ((32768 - a0) >> rate), down0 = a0 - (a0 >> rate);
+            int up1 = a1 + ((32768 - a1) >> rate), down1 = a1 - (a1 >> rate);
+            int up2 = a2 + ((32768 - a2) >> rate), down2 = a2 - (a2 >> rate);
+            r0 = (ushort)(up0 ^ ((up0 ^ down0) & m0));
+            Unsafe.Add(ref r0, 1) = (ushort)(up1 ^ ((up1 ^ down1) & m1));
+            Unsafe.Add(ref r0, 2) = (ushort)(up2 ^ ((up2 ^ down2) & m2));
+            Unsafe.Add(ref r0, 4) = (ushort)(count + ((count - 32) >>> 31));
+        }
         return sym;
     }
 
@@ -296,7 +396,7 @@ internal ref struct Av1SymbolDecoder
 
     internal void Exit()
     {
-        if (_symbolMaxBits < -14)
+        if (8L * _data.Length - 8L * _bytePos + _cnt < -14)
             throw new InvalidDataException("AV1 symbol decoder overran tile payload.");
     }
 }
