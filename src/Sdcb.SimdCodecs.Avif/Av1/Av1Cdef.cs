@@ -71,7 +71,11 @@ internal static class Av1Cdef
                      && st.Skips[(r + 1) * miCols + (c + 1)] != 0;
             if (skip) continue;
 
-            FindDirection(srcPlanes[0], pic.PlaneStrides[0], bitDepth, r, c, out int yDir, out int variance);
+            // The direction and its variance only steer the primary taps (the luma direction and strength, the chroma
+            // direction); with no primary strength in any plane the filter does not depend on them.
+            int yDir = 0, variance = 0;
+            if (fh.CdefYPriStrength[idx] != 0 || (numPlanes > 1 && fh.CdefUvPriStrength[idx] != 0))
+                FindDirection(srcPlanes[0], pic.PlaneStrides[0], bitDepth, r, c, out yDir, out variance);
 
             // Luma
             int priStr = fh.CdefYPriStrength[idx] << coeffShift;
@@ -326,7 +330,7 @@ internal static class Av1Cdef
         variance = (bestCost - cost[(yDir + 4) & 7]) >> 10;
     }
 
-    private static void FilterBlock(
+    internal static void FilterBlock(
         ushort[] src, ushort[] dst, int stride,
         int miRows, int miCols, int subX, int subY, int coeffShift,
         int r, int c, int priStr, int secStr, int damping, int dir)
@@ -363,6 +367,13 @@ internal static class Av1Cdef
                 FilterInterior4x4_V128(src, dst, stride, x0, y0, tapSet, priStr, priDampAdj, secStr, secDampAdj, dir, dirSec1, dirSec2);
                 return;
             }
+        }
+
+        // Blocks at the frame edge, and 4x8 chroma (4:2:2) anywhere.
+        if (Vector128.IsHardwareAccelerated)
+        {
+            FilterPaddedV128(src, dst, stride, x0, y0, w, h, maxX, maxY, tapSet, priStr, priDampAdj, secStr, secDampAdj, dir, dirSec1, dirSec2);
+            return;
         }
 
         FilterBlockScalar(src, dst, stride, x0, y0, w, h, maxX, maxY, tapSet, priStr, priDampAdj, secStr, secDampAdj, dir, dirSec1, dirSec2);
@@ -694,11 +705,132 @@ internal static class Av1Cdef
         }
     }
 
+    /// <summary>
+    /// Marks a tap outside the frame in <see cref="FilterPaddedV128"/>'s block. Against any sample x (at most 4095) its
+    /// difference is at least 28672, and Constrain then gives 0 for every strength and damping CDEF uses: the shift
+    /// is max(0, damping - FloorLog2(T)) with damping at most 10, so (28672 &gt;&gt; shift) is at least
+    /// 28 * 2^FloorLog2(T) &gt; T (or 28672 &gt; T itself at shift 0). It is above every sample, so it never wins the
+    /// minimum; the maximum masks it out. So the scalar code's skipped taps are the sentinel's zero contributions.
+    /// </summary>
+    private const short Unavailable = short.MaxValue;
+
+    /// <summary>
+    /// Any block (w, h in {4, 8}): the block and its 2-sample border are copied into a small buffer with taps outside
+    /// [0, maxX) x [0, maxY) set to <see cref="Unavailable"/>, then filtered as an interior block with the maximum
+    /// masked, so it equals <see cref="FilterBlockScalar"/>, which skips those taps.
+    /// </summary>
+    [SkipLocalsInit] // the buffer is filled for every row and column the taps read before it is read
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    internal static unsafe void FilterPaddedV128(
+        ushort[] src, ushort[] dst, int stride,
+        int x0, int y0, int w, int h, int maxX, int maxY,
+        int tapSet, int priStr, int priDampAdj, int secStr, int secDampAdj,
+        int dir, int dirSec1, int dirSec2)
+    {
+        // Writes land at (y0 + r) * stride + x0 + c, r < h, c < w: one check, else the scalar path. Reads of src are
+        // bounds-checked array accesses below.
+        if (x0 < 0 || y0 < 0 || x0 + w > stride || (long)(y0 + h - 1) * stride + x0 + w > dst.Length)
+        {
+            FilterBlockScalar(src, dst, stride, x0, y0, w, h, maxX, maxY, tapSet, priStr, priDampAdj, secStr, secDampAdj, dir, dirSec1, dirSec2);
+            return;
+        }
+
+        // Block sample (r, c) at buf[(r + 2) * T + c + 2]; taps reach 2 rows and columns out, and a row's 8-lane load
+        // starts at column c + dx >= -2 and ends at w + 1 + ... <= 11 < T.
+        const int T = 16;
+        short* buf = stackalloc short[12 * T];
+        for (int r = -2; r < h + 2; r++)
+        {
+            int sy = y0 + r;
+            short* row = buf + (r + 2) * T + 2;
+            if ((uint)sy >= (uint)maxY)
+            {
+                for (int c = -2; c < w + 2; c++)
+                    row[c] = Unavailable;
+                continue;
+            }
+            int rowOff = sy * stride;
+            for (int c = -2; c < w + 2; c++)
+            {
+                int sx = x0 + c;
+                row[c] = (uint)sx < (uint)maxX ? (short)src[rowOff + sx] : Unavailable;
+            }
+        }
+
+        int pOff0 = Av1Tables.CdefDirections[(dir * 2) * 2] * T + Av1Tables.CdefDirections[(dir * 2) * 2 + 1];
+        int pOff1 = Av1Tables.CdefDirections[(dir * 2 + 1) * 2] * T + Av1Tables.CdefDirections[(dir * 2 + 1) * 2 + 1];
+        int s1Off0 = Av1Tables.CdefDirections[(dirSec1 * 2) * 2] * T + Av1Tables.CdefDirections[(dirSec1 * 2) * 2 + 1];
+        int s1Off1 = Av1Tables.CdefDirections[(dirSec1 * 2 + 1) * 2] * T + Av1Tables.CdefDirections[(dirSec1 * 2 + 1) * 2 + 1];
+        int s2Off0 = Av1Tables.CdefDirections[(dirSec2 * 2) * 2] * T + Av1Tables.CdefDirections[(dirSec2 * 2) * 2 + 1];
+        int s2Off1 = Av1Tables.CdefDirections[(dirSec2 * 2 + 1) * 2] * T + Av1Tables.CdefDirections[(dirSec2 * 2 + 1) * 2 + 1];
+
+        Vector128<short> vPriStr = Vector128.Create((short)priStr);
+        Vector128<short> vSecStr = Vector128.Create((short)secStr);
+        Vector128<short> vPTap0 = Vector128.Create((short)PriTaps[tapSet, 0]);
+        Vector128<short> vPTap1 = Vector128.Create((short)PriTaps[tapSet, 1]);
+        Vector128<short> vSTap0 = Vector128.Create((short)SecTaps[tapSet, 0]);
+        Vector128<short> vSTap1 = Vector128.Create((short)SecTaps[tapSet, 1]);
+        Vector128<short> vEight = Vector128.Create((short)8);
+        Vector128<short> vUnavail = Vector128.Create(Unavailable);
+        // The twelve taps: primary 0 and 1, then secondary 0 (both directions), then secondary 1, each as -off, +off.
+        int* offs = stackalloc int[12];
+        offs[0] = -pOff0; offs[1] = pOff0; offs[2] = -pOff1; offs[3] = pOff1;
+        offs[4] = -s1Off0; offs[5] = s1Off0; offs[6] = -s2Off0; offs[7] = s2Off0;
+        offs[8] = -s1Off1; offs[9] = s1Off1; offs[10] = -s2Off1; offs[11] = s2Off1;
+
+        fixed (ushort* dstBase = dst)
+        {
+            short* dBase = (short*)dstBase;
+            // Eight lanes: one row of an 8-wide block, or two rows of a 4-wide one.
+            int rowsPerStep = w == 8 ? 1 : 2;
+            for (int i = 0; i < h; i += rowsPerStep)
+            {
+                short* r0 = buf + (i + 2) * T + 2;
+                short* r1 = r0 + T;
+                Vector128<short> x = w == 8 ? Vector128.Load(r0) : Load2x4(r0, r1);
+                Vector128<short> sum = Vector128<short>.Zero;
+                Vector128<short> max = x;
+                Vector128<short> min = x;
+
+                for (int k = 0; k < 12; k++)
+                {
+                    int off = offs[k];
+                    Vector128<short> p = w == 8 ? Vector128.Load(r0 + off) : Load2x4(r0 + off, r1 + off);
+                    min = Vector128.Min(min, p);
+                    max = Vector128.Max(max, Vector128.AndNot(p, Vector128.Equals(p, vUnavail)));
+                    if (k < 4)
+                    {
+                        if (priStr != 0)
+                            sum += (k < 2 ? vPTap0 : vPTap1) * ConstrainV128(p - x, vPriStr, priDampAdj);
+                    }
+                    else if (secStr != 0)
+                    {
+                        sum += (k < 8 ? vSTap0 : vSTap1) * ConstrainV128(p - x, vSecStr, secDampAdj);
+                    }
+                }
+
+                Vector128<short> delta = Vector128.ShiftRightArithmetic(sum + Vector128.ShiftRightArithmetic(sum, 15) + vEight, 4);
+                Vector128<short> res = Vector128.Min(max, Vector128.Max(min, x + delta));
+
+                short* d0 = dBase + (y0 + i) * stride + x0;
+                if (w == 8)
+                {
+                    Vector128.Store(res, d0);
+                }
+                else
+                {
+                    *(long*)d0 = res.AsInt64().GetElement(0);
+                    *(long*)(d0 + stride) = res.AsInt64().GetElement(1);
+                }
+            }
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe Vector128<short> Load2x4(short* a, short* b)
         => Vector128.Create(*(long*)a, *(long*)b).AsInt16();
 
-    private static void FilterBlockScalar(
+    internal static void FilterBlockScalar(
         ushort[] src, ushort[] dst, int stride,
         int x0, int y0, int w, int h, int maxX, int maxY,
         int tapSet, int priStr, int priDampAdj, int secStr, int secDampAdj,

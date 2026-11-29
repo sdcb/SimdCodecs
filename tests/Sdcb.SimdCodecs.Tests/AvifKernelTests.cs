@@ -151,6 +151,49 @@ public sealed class AvifKernelTests
         }
     }
 
+    /// <summary>
+    /// CDEF blocks at every frame edge and corner (taps outside the frame skipped) and 4x8 chroma: the padded vector
+    /// kernel against the scalar filter, over random strengths, dampings and directions.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Depths))]
+    public void CdefPaddedBlock_VectorEqualsScalar(int bitDepth)
+    {
+        if (!Vector128.IsHardwareAccelerated)
+            return;
+        var rng = new Random(500 + bitDepth);
+        int coeffShift = bitDepth - 8, maxSample = (1 << bitDepth) - 1;
+        const int stride = 40, rows = 40;
+        int[] secValues = [0, 1, 2, 4];
+        for (int trial = 0; trial < 3000; trial++)
+        {
+            int w = rng.Next(2) == 0 ? 4 : 8, h = rng.Next(2) == 0 ? 4 : 8;
+            int maxX = 16 + rng.Next(16), maxY = 16 + rng.Next(16);
+            // Near an edge or corner (or inside), within the frame.
+            int x0 = rng.Next(4) switch { 0 => 0, 1 => maxX - w, 2 => rng.Next(0, 3), _ => rng.Next(0, maxX - w + 1) };
+            int y0 = rng.Next(4) switch { 0 => 0, 1 => maxY - h, 2 => rng.Next(0, 3), _ => rng.Next(0, maxY - h + 1) };
+            var src = new ushort[stride * rows];
+            int noise = trial % 3 == 0 ? maxSample : 1 << (coeffShift + rng.Next(5));
+            int baseV = rng.Next(maxSample + 1);
+            for (int i = 0; i < src.Length; i++)
+                src[i] = (ushort)Math.Clamp(baseV + rng.Next(-noise, noise + 1), 0, maxSample);
+            int priStr = rng.Next(16) << coeffShift;
+            if (priStr != 0 && rng.Next(2) == 0)
+                priStr = (priStr * (4 + rng.Next(13)) + 8) >> 4; // the variance adjustment
+            int secStr = secValues[rng.Next(4)] << coeffShift;
+            int damping = 3 + rng.Next(4) + coeffShift - rng.Next(2);
+            int tapSet = (priStr >> coeffShift) & 1;
+            int priDampAdj = priStr != 0 ? Math.Max(0, damping - Av1Constants.FloorLog2(priStr)) : 0;
+            int secDampAdj = secStr != 0 ? Math.Max(0, damping - Av1Constants.FloorLog2(secStr)) : 0;
+            int dir = rng.Next(8);
+            var expected = (ushort[])src.Clone();
+            Av1Cdef.FilterBlockScalar(src, expected, stride, x0, y0, w, h, maxX, maxY, tapSet, priStr, priDampAdj, secStr, secDampAdj, dir, (dir + 6) & 7, (dir + 2) & 7);
+            var actual = (ushort[])src.Clone();
+            Av1Cdef.FilterPaddedV128(src, actual, stride, x0, y0, w, h, maxX, maxY, tapSet, priStr, priDampAdj, secStr, secDampAdj, dir, (dir + 6) & 7, (dir + 2) & 7);
+            actual.ShouldBe(expected, $"{bitDepth}-bit {w}x{h} at ({x0},{y0}) in {maxX}x{maxY} pri={priStr} sec={secStr} damp={damping} dir={dir}");
+        }
+    }
+
     [Theory]
     [MemberData(nameof(Depths))]
     public void Paeth_VectorEqualsScalar(int bitDepth)
