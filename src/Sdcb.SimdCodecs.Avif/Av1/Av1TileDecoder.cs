@@ -43,7 +43,7 @@ internal sealed class Av1TileDecoder
     private readonly Av1Picture _pic;
     private readonly Av1FrameState _st;
     private readonly Av1DecoderSession _session;
-    private readonly Av1InterPredict _interPred;
+    private readonly Av1InterPredict<ushort> _interPred;
     private readonly Av1CdfState _cdf = new();
 
     private int _miRowStart, _miRowEnd, _miColStart, _miColEnd;
@@ -146,7 +146,7 @@ internal sealed class Av1TileDecoder
         _pic = pic;
         _st = st;
         _session = session;
-        _interPred = new Av1InterPredict(seq, fh, pic, st, session);
+        _interPred = new Av1InterPredict<ushort>(seq, fh, pic, st, session);
 
         int numPlanes = seq.NumPlanes;
         _aboveLevelContext = new byte[numPlanes][];

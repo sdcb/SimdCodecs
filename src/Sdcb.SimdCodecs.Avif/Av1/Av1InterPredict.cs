@@ -1,6 +1,9 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using static Sdcb.SimdCodecs.Avif.Av1.Av1InterPredict;
 
 namespace Sdcb.SimdCodecs.Avif.Av1;
 
@@ -9,7 +12,12 @@ namespace Sdcb.SimdCodecs.Avif.Av1;
 /// global &amp; local warped motion (§7.11.3.5–8), OBMC (§7.11.3.9–10), compound average,
 /// distance-weighted (JNT), wedge mask, difference-weighted mask, and InterIntra blending.
 /// </summary>
-internal sealed partial class Av1InterPredict
+/// <typeparam name="T">
+/// The plane sample type (byte for an 8-bit sequence, ushort otherwise; see <see cref="Px"/>). Every picture of a
+/// sequence stores the same type; a reference picture of another type is invalid data.
+/// </typeparam>
+/// <remarks>The sample-type-independent kernels and the tables are in <see cref="Av1InterPredict"/>.</remarks>
+internal sealed class Av1InterPredict<T> where T : unmanaged
 {
     private readonly Av1SequenceHeader _seq;
     private readonly Av1FrameHeader _fh;
@@ -26,8 +34,9 @@ internal sealed partial class Av1InterPredict
     // Intermediate height for scaled refs up to 2x scale: ((127 * 2048 + 1023) >> 10) + 8 = 263 -> 288
     private int[] _interBuf = RentCleared(288 * 128);
     // A block's clamped source rectangle (rows h + 7, columns w + 8) when its taps reach past the frame.
-    private ushort[] _edgeBuf = ArrayPool<ushort>.Shared.Rent(135 * 136);
+    private T[] _edgeBuf = ArrayPool<T>.Shared.Rent(135 * 136);
     private readonly int[] _warpInter = new int[15 * 8];
+    private readonly short[] _warpT = new short[8 * 16]; // the SSSE3 warp's transposed horizontal outputs
     private readonly byte[] _mask = new byte[128 * 128];
     private int _maskW;
 
@@ -42,6 +51,7 @@ internal sealed partial class Av1InterPredict
         Av1FrameState st,
         Av1DecoderSession session)
     {
+        Px.Check<T>();
         _seq = seq;
         _fh = fh;
         _pic = pic;
@@ -66,7 +76,7 @@ internal sealed partial class Av1InterPredict
         }
         _pred0 = _pred1 = _obmcPred = _interBuf = [];
         if (_edgeBuf.Length > 0)
-            ArrayPool<ushort>.Shared.Return(_edgeBuf);
+            ArrayPool<T>.Shared.Return(_edgeBuf);
         _edgeBuf = [];
     }
 
@@ -194,7 +204,7 @@ internal sealed partial class Av1InterPredict
             FillDiffWtdMask(w, h, bd, interPostRound, maskType);
         }
 
-        ushort[] dstPlane = _pic.Planes[plane];
+        T[] dstPlane = _pic.PlanesOf<T>()[plane];
         int dstStride = _pic.PlaneStrides[plane];
         int maxSample = (1 << bd) - 1;
 
@@ -216,15 +226,7 @@ internal sealed partial class Av1InterPredict
             else if (Vector128.IsHardwareAccelerated && w >= 4)
                 Av1InterPredictSimd.WriteSingleV128(_pred0, dstPlane, dstStride, x, y, w, h, maxSample);
             else
-            {
-                for (int r = 0; r < h; r++)
-                {
-                    int dstOff = (y + r) * dstStride + x;
-                    int srcOff = r * w;
-                    for (int c = 0; c < w; c++)
-                        dstPlane[dstOff + c] = (ushort)Math.Clamp(_pred0[srcOff + c], 0, maxSample);
-                }
-            }
+                WriteSingleScalar(_pred0, dstPlane, dstStride, x, y, w, h, maxSample);
         }
         else if (compoundType == Av1Constants.CompoundAverage)
         {
@@ -234,15 +236,7 @@ internal sealed partial class Av1InterPredict
             else if (Vector128.IsHardwareAccelerated && w >= 4)
                 Av1InterPredictSimd.BlendAvgV128(_pred0, _pred1, dstPlane, dstStride, x, y, w, h, shift, maxSample);
             else
-            {
-                for (int r = 0; r < h; r++)
-                {
-                    int dstOff = (y + r) * dstStride + x;
-                    int srcOff = r * w;
-                    for (int c = 0; c < w; c++)
-                        dstPlane[dstOff + c] = (ushort)Math.Clamp(Av1Constants.Round2(_pred0[srcOff + c] + _pred1[srcOff + c], shift), 0, maxSample);
-                }
-            }
+                BlendAvgScalar(_pred0, _pred1, dstPlane, dstStride, x, y, w, h, shift, maxSample);
         }
         else if (compoundType == Av1Constants.CompoundDistance)
         {
@@ -253,18 +247,7 @@ internal sealed partial class Av1InterPredict
             else if (Vector128.IsHardwareAccelerated && w >= 4)
                 Av1InterPredictSimd.BlendDistV128(_pred0, _pred1, dstPlane, dstStride, x, y, w, h, fwdWeight, bckWeight, shift, maxSample);
             else
-            {
-                for (int r = 0; r < h; r++)
-                {
-                    int dstOff = (y + r) * dstStride + x;
-                    int srcOff = r * w;
-                    for (int c = 0; c < w; c++)
-                    {
-                        int val = Av1Constants.Round2(fwdWeight * _pred0[srcOff + c] + bckWeight * _pred1[srcOff + c], shift);
-                        dstPlane[dstOff + c] = (ushort)Math.Clamp(val, 0, maxSample);
-                    }
-                }
-            }
+                BlendDistScalar(_pred0, _pred1, dstPlane, dstStride, x, y, w, h, fwdWeight, bckWeight, shift, maxSample);
         }
         else
         {
@@ -321,23 +304,28 @@ internal sealed partial class Av1InterPredict
     }
 
     // A reference frame decoded under another sequence header (a new one may arrive between frames) has other plane
-    // geometry: its chroma planes can be half the size the current subsampling implies, or missing. Conforming streams
-    // never reference such a frame, so it is invalid data.
+    // geometry: its chroma planes can be half the size the current subsampling implies, or missing, or another sample
+    // type. Conforming streams never reference such a frame, so it is invalid data. After this check the reference's
+    // planes are T[] (PlanesOf<T> cannot throw).
     private void CheckReferenceFormat(Av1RefFrame slot)
     {
-        if (slot.SubsamplingX != _seq.SubsamplingX || slot.SubsamplingY != _seq.SubsamplingY || slot.BitDepth != _seq.BitDepth)
+        if (slot.SubsamplingX != _seq.SubsamplingX || slot.SubsamplingY != _seq.SubsamplingY || slot.BitDepth != _seq.BitDepth
+            || slot.Picture is null || slot.Picture.BytePlanes != Px.Is8<T>())
             throw new InvalidDataException("AV1 inter prediction references a frame with a different sample format.");
     }
 
     // The proof behind every unchecked reference read (scalar clamps, the interior fast paths and the pointer reads in
     // Av1InterPredictSimd): each sample read sits at row sy in [0, lastY] and column sx in [0, lastX], so with
     // lastX < refStride and (lastY + 1) * refStride <= refBuf.Length the offset sy * refStride + sx is in range.
-    private static void CheckReferenceBounds(Av1Picture refPic, int plane, int lastX, int lastY)
+    // refPic is the current picture or a reference that passed CheckReferenceFormat, so its planes are T[].
+    private static T[] CheckReferenceBounds(Av1Picture refPic, int plane, int lastX, int lastY)
     {
-        if ((uint)plane >= (uint)refPic.Planes.Length || lastX < 0 || lastY < 0
+        T[][] planes = refPic.PlanesOf<T>();
+        if ((uint)plane >= (uint)planes.Length || lastX < 0 || lastY < 0
             || lastX >= refPic.PlaneStrides[plane]
-            || (long)(lastY + 1) * refPic.PlaneStrides[plane] > refPic.Planes[plane].Length)
+            || (long)(lastY + 1) * refPic.PlaneStrides[plane] > planes[plane].Length)
             throw new InvalidDataException("AV1 reference frame is smaller than the prediction requires.");
+        return planes[plane];
     }
 
     /// <summary>
@@ -361,17 +349,16 @@ internal sealed partial class Av1InterPredict
         int subY = plane > 0 ? _seq.SubsamplingY : 0;
         int lastX = ((slot.UpscaledWidth + subX) >> subX) - 1;
         int lastY = ((slot.FrameHeight + subY) >> subY) - 1;
-        CheckReferenceBounds(slot.Picture, plane, lastX, lastY);
+        T[] refBuf = CheckReferenceBounds(slot.Picture, plane, lastX, lastY);
         int xInt = startX >> 10;
         int yInt = startY >> 10;
         if (xInt < 0 || xInt + w - 1 > lastX)
             return false;
 
-        ushort[] dstPlane = _pic.Planes[plane];
+        T[] dstPlane = _pic.PlanesOf<T>()[plane];
         int dstStride = _pic.PlaneStrides[plane];
         if (x < 0 || y < 0 || x + w > dstStride || (long)(y + h - 1) * dstStride + x + w > dstPlane.Length)
             throw new InvalidDataException("AV1 inter prediction block lies outside the frame.");
-        ushort[] refBuf = slot.Picture.Planes[plane];
         int refStride = slot.Picture.PlaneStrides[plane];
         for (int r = 0; r < h; r++)
         {
@@ -399,20 +386,31 @@ internal sealed partial class Av1InterPredict
             var slot = _session.RefFrames[refIdx];
             if (!slot.Valid || slot.Picture is null)
                 throw new InvalidDataException($"AV1 inter prediction references invalid frame slot {refIdx}.");
+            CheckReferenceFormat(slot);
             refPic = slot.Picture;
             refUpW = slot.UpscaledWidth;
             refH = slot.FrameHeight;
         }
 
-        if (refIdx >= 0)
-            CheckReferenceFormat(_session.RefFrames[refIdx]);
         int subX = plane > 0 ? _seq.SubsamplingX : 0;
         int subY = plane > 0 ? _seq.SubsamplingY : 0;
         int lastX = ((refUpW + subX) >> subX) - 1;
         int lastY = ((refH + subY) >> subY) - 1;
-        CheckReferenceBounds(refPic, plane, lastX, lastY);
-        ushort[] refBuf = refPic.Planes[plane];
+        T[] refBuf = CheckReferenceBounds(refPic, plane, lastX, lastY);
         int refStride = refPic.PlaneStrides[plane];
+
+        int hFilter = _st.InterpFilters[candIdx * 2 + 1];
+        if (w <= 4)
+        {
+            if (hFilter is Av1Constants.EightTap or Av1Constants.EightTapSharp) hFilter = 4;
+            else if (hFilter == Av1Constants.EightTapSmooth) hFilter = 5;
+        }
+        int vFilter = _st.InterpFilters[candIdx * 2];
+        if (h <= 4)
+        {
+            if (vFilter is Av1Constants.EightTap or Av1Constants.EightTapSharp) vFilter = 4;
+            else if (vFilter == Av1Constants.EightTapSmooth) vFilter = 5;
+        }
 
         // Fast unscaled paths (xStep == 1024 && yStep == 1024): 99.9% of AV1 Inter blocks.
         if (xStep == 1024 && yStep == 1024)
@@ -431,7 +429,7 @@ internal sealed partial class Av1InterPredict
                     for (int r = 0; r < h; r++)
                     {
                         int sy = Av1Constants.Clip3(0, lastY, yInt + r);
-                        WidenRow(refBuf.AsSpan(sy * refStride + xInt, w), pred.AsSpan(r * w, w), leftShift);
+                        WidenRow<T>(refBuf.AsSpan(sy * refStride + xInt, w), pred.AsSpan(r * w, w), leftShift);
                     }
                 }
                 else
@@ -441,16 +439,8 @@ internal sealed partial class Av1InterPredict
                         int sy = Av1Constants.Clip3(0, lastY, yInt + r);
                         int srcRow = sy * refStride;
                         int dstOff = r * w;
-                        if (leftShift == 0)
-                        {
-                            for (int c = 0; c < w; c++)
-                                pred[dstOff + c] = refBuf[srcRow + Av1Constants.Clip3(0, lastX, xInt + c)];
-                        }
-                        else
-                        {
-                            for (int c = 0; c < w; c++)
-                                pred[dstOff + c] = refBuf[srcRow + Av1Constants.Clip3(0, lastX, xInt + c)] << leftShift;
-                        }
+                        for (int c = 0; c < w; c++)
+                            pred[dstOff + c] = Px.Get(refBuf[srcRow + Av1Constants.Clip3(0, lastX, xInt + c)]) << leftShift;
                     }
                 }
                 return;
@@ -463,175 +453,22 @@ internal sealed partial class Av1InterPredict
                 // copy of its source rectangle with the columns (and rows) clamped as §7.11.3.4 clamps every tap, so
                 // every block takes the same kernels and gets the samples the per-tap clamps would give.
                 bool interior = phaseX == 0 ? xInt >= 0 && xInt + w - 1 <= lastX : xInt - 3 >= 0 && xInt + w + 3 <= lastX;
+                bool wide = Avx2.IsSupported && w >= 8;
                 if (interior)
                 {
-                    PredictUnscaled(refBuf, refStride, lastY, xInt, yInt, phaseX, phaseY, w, h, candIdx, interRound0, interRound1, pred);
+                    PredictUnscaled(refBuf, refStride, lastY, xInt, yInt, phaseX, phaseY, w, h, hFilter, vFilter, interRound0, interRound1, _interBuf, pred, wide);
                 }
                 else
                 {
                     int edgeStride = w + 8;
-                    BuildEdgeBlock(refBuf, refStride, lastX, lastY, xInt - 3, yInt - 3, edgeStride, h + 7);
-                    PredictUnscaled(_edgeBuf, edgeStride, h + 6, 3, 3, phaseX, phaseY, w, h, candIdx, interRound0, interRound1, pred);
+                    BuildEdgeBlock(refBuf, refStride, lastX, lastY, xInt - 3, yInt - 3, edgeStride, h + 7, _edgeBuf);
+                    PredictUnscaled(_edgeBuf, edgeStride, h + 6, 3, 3, phaseX, phaseY, w, h, hFilter, vFilter, interRound0, interRound1, _interBuf, pred, wide);
                 }
                 return;
             }
         }
 
-        int intermediateHeight = (((h - 1) * yStep + (1 << Av1Constants.ScaleSubpelBits) - 1) >> Av1Constants.ScaleSubpelBits) + 8;
-
-        int hFilter = _st.InterpFilters[candIdx * 2 + 1];
-        if (w <= 4)
-        {
-            if (hFilter is Av1Constants.EightTap or Av1Constants.EightTapSharp)
-                hFilter = 4;
-            else if (hFilter == Av1Constants.EightTapSmooth)
-                hFilter = 5;
-        }
-
-        int yBase = y >> 10;
-        int hFilterBase = hFilter * 128;
-        for (int r = 0; r < intermediateHeight; r++)
-        {
-            int srcRow = Av1Constants.Clip3(0, lastY, yBase + r - 3) * refStride;
-            int interRow = r * w;
-            for (int c = 0; c < w; c++)
-            {
-                int p = x + xStep * c;
-                int phaseOff = hFilterBase + (((p >> 6) & Av1Constants.SubpelMask) << 3);
-                int pInt = (p >> 10) - 3;
-                int s = 0;
-                for (int t = 0; t < 8; t++)
-                    s += SubpelFilters[phaseOff + t] * refBuf[srcRow + Av1Constants.Clip3(0, lastX, pInt + t)];
-                _interBuf[interRow + c] = Av1Constants.Round2(s, interRound0);
-            }
-        }
-
-        int vFilter = _st.InterpFilters[candIdx * 2];
-        if (h <= 4)
-        {
-            if (vFilter is Av1Constants.EightTap or Av1Constants.EightTapSharp)
-                vFilter = 4;
-            else if (vFilter == Av1Constants.EightTapSmooth)
-                vFilter = 5;
-        }
-
-        int yFrac = y & 1023;
-        int vFilterBase = vFilter * 128;
-        for (int r = 0; r < h; r++)
-        {
-            int p = yFrac + yStep * r;
-            int phaseOff = vFilterBase + (((p >> 6) & Av1Constants.SubpelMask) << 3);
-            int pInt = p >> 10;
-            int dstRow = r * w;
-            for (int c = 0; c < w; c++)
-            {
-                int s = 0;
-                for (int t = 0; t < 8; t++)
-                    s += SubpelFilters[phaseOff + t] * _interBuf[(pInt + t) * w + c];
-                pred[dstRow + c] = Av1Constants.Round2(s, interRound1);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Unscaled sub-pixel prediction of a w x h block (w &gt;= 4, not both phases zero) from <paramref name="src"/>, whose
-    /// columns [xInt - 3, xInt + w + 3] exist and whose rows are clamped to [0, lastY].
-    /// </summary>
-    private void PredictUnscaled(ushort[] src, int srcStride, int lastY, int xInt, int yInt, int phaseX, int phaseY,
-        int w, int h, int candIdx, int interRound0, int interRound1, int[] pred)
-    {
-        int hFilter = _st.InterpFilters[candIdx * 2 + 1];
-        if (w <= 4)
-        {
-            if (hFilter is Av1Constants.EightTap or Av1Constants.EightTapSharp) hFilter = 4;
-            else if (hFilter == Av1Constants.EightTapSmooth) hFilter = 5;
-        }
-        int vFilter = _st.InterpFilters[candIdx * 2];
-        if (h <= 4)
-        {
-            if (vFilter is Av1Constants.EightTap or Av1Constants.EightTapSharp) vFilter = 4;
-            else if (vFilter == Av1Constants.EightTapSmooth) vFilter = 5;
-        }
-        int fOffH = hFilter * 128 + (phaseX << 3);
-        int fOffV = vFilter * 128 + (phaseY << 3);
-        bool wide = Avx2.IsSupported && w >= 8;
-
-        if (phaseX == 0)
-        {
-            int netShift = interRound1 - (7 - interRound0);
-            if (wide)
-                Av1InterPredictSimd.ConvolveVertOnlyInteriorV256(src, srcStride, lastY, xInt, yInt, w, h, SubpelFilters, fOffV, netShift, pred);
-            else
-                Av1InterPredictSimd.ConvolveVertOnlyInteriorV128(src, srcStride, lastY, xInt, yInt, w, h, SubpelFilters, fOffV, netShift, pred);
-        }
-        else if (phaseY == 0)
-        {
-            int postShift = interRound1 - 7; // 4 (8/10-bit single), 2 (12-bit single), or 0 (compound)
-            if (wide)
-                Av1InterPredictSimd.ConvolveHorizInteriorV256(src, srcStride, lastY, xInt, yInt, h, w, SubpelFilters, fOffH, interRound0, postShift, pred);
-            else
-                Av1InterPredictSimd.ConvolveHorizInteriorV128(src, srcStride, lastY, xInt, yInt, h, w, SubpelFilters, fOffH, interRound0, postShift, pred);
-        }
-        else if (wide)
-        {
-            Av1InterPredictSimd.ConvolveHorizInteriorV256(src, srcStride, lastY, xInt, yInt - 3, h + 7, w, SubpelFilters, fOffH, interRound0, 0, _interBuf);
-            Av1InterPredictSimd.ConvolveVertIntV256(_interBuf, w, h, SubpelFilters, fOffV, interRound1, pred);
-        }
-        else
-        {
-            Av1InterPredictSimd.ConvolveHorizInteriorV128(src, srcStride, lastY, xInt, yInt - 3, h + 7, w, SubpelFilters, fOffH, interRound0, 0, _interBuf);
-            Av1InterPredictSimd.ConvolveVertIntV128(_interBuf, w, h, SubpelFilters, fOffV, interRound1, pred);
-        }
-    }
-
-    /// <summary>
-    /// Copies the reference rectangle with top-left (x0, y0), <paramref name="cols"/> x <paramref name="rows"/>, into
-    /// <see cref="_edgeBuf"/> (row stride <paramref name="cols"/>), every coordinate clamped to the plane as the
-    /// prediction clamps its taps.
-    /// </summary>
-    private void BuildEdgeBlock(ushort[] refBuf, int refStride, int lastX, int lastY, int x0, int y0, int cols, int rows)
-    {
-        // Columns [left, right) of the rectangle are inside [0, lastX]; the rest repeat the edge sample.
-        int left = Math.Clamp(-x0, 0, cols);
-        int right = Math.Clamp(lastX + 1 - x0, left, cols);
-        Span<ushort> dst = _edgeBuf.AsSpan(0, cols * rows);
-        for (int r = 0; r < rows; r++)
-        {
-            int srcRow = Av1Constants.Clip3(0, lastY, y0 + r) * refStride;
-            Span<ushort> d = dst.Slice(r * cols, cols);
-            if (right > left)
-                refBuf.AsSpan(srcRow + x0 + left, right - left).CopyTo(d[left..right]);
-            if (left > 0)
-                d[..left].Fill(refBuf[srcRow]);
-            if (right < cols)
-                d[right..].Fill(refBuf[srcRow + lastX]);
-        }
-    }
-
-    /// <summary><c>dst[i] = src[i] &lt;&lt; shift</c>.</summary>
-    private static void WidenRow(ReadOnlySpan<ushort> src, Span<int> dst, int shift)
-    {
-        int done = Vector128.IsHardwareAccelerated ? WidenRowVector(src, dst, shift) : 0;
-        WidenRowScalar(src, dst, shift, done);
-    }
-
-    internal static void WidenRowScalar(ReadOnlySpan<ushort> src, Span<int> dst, int shift, int start)
-    {
-        for (int c = start; c < src.Length; c++)
-            dst[c] = src[c] << shift;
-    }
-
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining | System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-    internal static int WidenRowVector(ReadOnlySpan<ushort> src, Span<int> dst, int shift)
-    {
-        int c = 0;
-        for (; c + 8 <= src.Length; c += 8)
-        {
-            var v = Vector128.Create(src.Slice(c, 8));
-            Vector128.ShiftLeft(Vector128.WidenLower(v).AsInt32(), shift).CopyTo(dst.Slice(c, 4));
-            Vector128.ShiftLeft(Vector128.WidenUpper(v).AsInt32(), shift).CopyTo(dst.Slice(c + 4, 4));
-        }
-        return c;
+        PredictScalar(refBuf, refStride, lastX, lastY, x, y, xStep, yStep, w, h, hFilter, vFilter, interRound0, interRound1, _interBuf, pred);
     }
 
     // §7.11.3.5 Block warp process
@@ -649,8 +486,7 @@ internal sealed partial class Av1InterPredict
         int subY = plane > 0 ? _seq.SubsamplingY : 0;
         int lastX = ((slot.UpscaledWidth + subX) >> subX) - 1;
         int lastY = ((slot.FrameHeight + subY) >> subY) - 1;
-        CheckReferenceBounds(slot.Picture, plane, lastX, lastY);
-        ushort[] refBuf = slot.Picture.Planes[plane];
+        T[] refBuf = CheckReferenceBounds(slot.Picture, plane, lastX, lastY);
         int refStride = slot.Picture.PlaneStrides[plane];
 
         int srcX = (x + j8 * 8 + 4) << subX;
@@ -668,87 +504,9 @@ internal sealed partial class Av1InterPredict
         int sy4 = (int)(y4 & ((1 << Av1Constants.WarpedModelPrecBits) - 1));
 
         if (Ssse3.IsSupported && ix4 - 7 >= 0 && ix4 + 7 <= lastX && WarpFitsInt16(_seq.BitDepth, interRound0))
-        {
-            BlockWarpSsse3(refBuf, refStride, lastY, ix4, sx4, iy4, sy4, alpha, beta, gamma, delta, i8, j8, w, h, interRound0, interRound1, pred);
-            return;
-        }
-
-        for (int i1 = -7; i1 < 8; i1++)
-        {
-            int srcRow = Av1Constants.Clip3(0, lastY, iy4 + i1) * refStride;
-            int interRow = (i1 + 7) * 8;
-            for (int i2 = -4; i2 < 4; i2++)
-            {
-                int sx = sx4 + alpha * i2 + beta * i1;
-                int offs = Av1Constants.Clip3(0, 192, Av1Constants.Round2(sx, Av1Constants.WarpedDiffPrecBits) + Av1Constants.WarpedPixelPrecShifts);
-                int fOff = offs << 3;
-                int xBase = ix4 + i2 - 3;
-                int s = 0;
-                for (int i3 = 0; i3 < 8; i3++)
-                    s += WarpedFilters[fOff + i3] * refBuf[srcRow + Av1Constants.Clip3(0, lastX, xBase + i3)];
-                _warpInter[interRow + (i2 + 4)] = Av1Constants.Round2(s, interRound0);
-            }
-        }
-
-        int rLimit = Math.Min(4, h - i8 * 8 - 4);
-        int cLimit = Math.Min(4, w - j8 * 8 - 4);
-        for (int i1 = -4; i1 < rLimit; i1++)
-        {
-            int dstRow = (i8 * 8 + i1 + 4) * w + j8 * 8 + 4;
-            for (int i2 = -4; i2 < cLimit; i2++)
-            {
-                int sy = sy4 + gamma * i2 + delta * i1;
-                int offs = Av1Constants.Clip3(0, 192, Av1Constants.Round2(sy, Av1Constants.WarpedDiffPrecBits) + Av1Constants.WarpedPixelPrecShifts);
-                int fOff = offs << 3;
-                int s = 0;
-                for (int i3 = 0; i3 < 8; i3++)
-                    s += WarpedFilters[fOff + i3] * _warpInter[(i1 + i3 + 4) * 8 + (i2 + 4)];
-                pred[dstRow + i2] = Av1Constants.Round2(s, interRound1);
-            }
-        }
-    }
-
-    // §7.11.3.6 Setup shear process
-    internal static bool SetupShear(ReadOnlySpan<int> warpParams, out int alpha, out int beta, out int gamma, out int delta)
-    {
-        if (warpParams[2] == 0)
-        {
-            alpha = beta = gamma = delta = 0;
-            return false;
-        }
-        int alpha0 = Av1Constants.Clip3(-32768, 32767, warpParams[2] - (1 << Av1Constants.WarpedModelPrecBits));
-        int beta0 = Av1Constants.Clip3(-32768, 32767, warpParams[3]);
-        ResolveDivisor(warpParams[2], out int divShift, out int divFactor);
-
-        long v = (long)warpParams[4] << Av1Constants.WarpedModelPrecBits;
-        int gamma0 = (int)Av1Constants.Clip3(-32768L, 32767L, Av1Constants.Round2Signed(v * divFactor, divShift));
-        long w = (long)warpParams[3] * warpParams[4];
-        int delta0 = (int)Av1Constants.Clip3(-32768L, 32767L,
-            warpParams[5] - Av1Constants.Round2Signed(w * divFactor, divShift) - (1 << Av1Constants.WarpedModelPrecBits));
-
-        alpha = Av1Constants.Round2Signed(alpha0, Av1Constants.WarpParamReduceBits) << Av1Constants.WarpParamReduceBits;
-        beta = Av1Constants.Round2Signed(beta0, Av1Constants.WarpParamReduceBits) << Av1Constants.WarpParamReduceBits;
-        gamma = Av1Constants.Round2Signed(gamma0, Av1Constants.WarpParamReduceBits) << Av1Constants.WarpParamReduceBits;
-        delta = Av1Constants.Round2Signed(delta0, Av1Constants.WarpParamReduceBits) << Av1Constants.WarpParamReduceBits;
-
-        if (4 * Math.Abs(alpha) + 7 * Math.Abs(beta) >= (1 << Av1Constants.WarpedModelPrecBits))
-            return false;
-        if (4 * Math.Abs(gamma) + 4 * Math.Abs(delta) >= (1 << Av1Constants.WarpedModelPrecBits))
-            return false;
-        return true;
-    }
-
-    // §7.11.3.7 Resolve divisor process
-    private static void ResolveDivisor(long d, out int divShift, out int divFactor)
-    {
-        long absD = Math.Abs(d);
-        int n = Av1Constants.FloorLog2(absD);
-        long e = absD - (1L << n);
-        int f = n > Av1Constants.DivLutBits
-            ? (int)Av1Constants.Round2(e, n - Av1Constants.DivLutBits)
-            : (int)(e << (Av1Constants.DivLutBits - n));
-        divShift = n + Av1Constants.DivLutPrecBits;
-        divFactor = d < 0 ? -DivLut[f] : DivLut[f];
+            BlockWarpSsse3(refBuf, refStride, lastY, ix4, sx4, iy4, sy4, alpha, beta, gamma, delta, i8, j8, w, h, interRound0, interRound1, _warpT, pred);
+        else
+            BlockWarpScalar(refBuf, refStride, lastX, lastY, ix4, sx4, iy4, sy4, alpha, beta, gamma, delta, i8, j8, w, h, interRound0, interRound1, _warpInter, pred);
     }
 
     // §7.11.3.8 Warp estimation process
@@ -818,8 +576,6 @@ internal sealed partial class Av1InterPredict
         return true;
     }
 
-    private static long LsProduct(long a, long b) => ((a * b) >> 2) + (a + b);
-
     // §7.11.3.9–10 Overlapped motion compensation
     private void ApplyObmc(
         int plane, int w, int h, int miRow, int miCol, int miSize,
@@ -828,7 +584,7 @@ internal sealed partial class Av1InterPredict
         int subX = plane > 0 ? _seq.SubsamplingX : 0;
         int subY = plane > 0 ? _seq.SubsamplingY : 0;
         int maxSample = (1 << bd) - 1;
-        ushort[] dstPlane = _pic.Planes[plane];
+        T[] dstPlane = _pic.PlanesOf<T>()[plane];
         int dstStride = _pic.PlaneStrides[plane];
 
         if (availU && Av1Constants.SubsampledSize(miSize, subX, subY) >= Av1Constants.Block8x8)
@@ -889,35 +645,15 @@ internal sealed partial class Av1InterPredict
     private void PredictAndBlendOverlap(
         int plane, int candIdx, int predX, int predY, int predW, int predH,
         int pass, byte[] mask, int maxSample, int interRound0, int interRound1,
-        ushort[] dstPlane, int dstStride)
+        T[] dstPlane, int dstStride)
     {
         int mvY = _st.Mvs[candIdx * 4];
         int mvX = _st.Mvs[candIdx * 4 + 1];
         int refIdx = _fh.RefFrameIdx[_st.RefFrames[candIdx * 2] - Av1Constants.LastFrame];
         ScaleMv(plane, refIdx, predX, predY, mvY, mvX, out int startX, out int startY, out int stepX, out int stepY);
         BlockInterPrediction(plane, refIdx, startX, startY, stepX, stepY, predW, predH, candIdx, interRound0, interRound1, _obmcPred);
-
-        for (int i = 0; i < predH; i++)
-        {
-            int dstOff = (predY + i) * dstStride + predX;
-            int srcOff = i * predW;
-            for (int j = 0; j < predW; j++)
-            {
-                int m = pass == 0 ? mask[i] : mask[j];
-                int op = Math.Clamp(_obmcPred[srcOff + j], 0, maxSample);
-                dstPlane[dstOff + j] = (ushort)Av1Constants.Round2(m * dstPlane[dstOff + j] + (64 - m) * op, 6);
-            }
-        }
+        ObmcBlend(_obmcPred, mask, pass, dstPlane, dstStride, predX, predY, predW, predH, maxSample);
     }
-
-    private static byte[] GetObmcMask(int length) => length switch
-    {
-        2 => ObmcMask2,
-        4 => ObmcMask4,
-        8 => ObmcMask8,
-        16 => ObmcMask16,
-        _ => ObmcMask32,
-    };
 
     // §7.11.3.11 Wedge mask
     private void FillWedgeMask(int miSize, int wedgeSign, int wedgeIndex, int w, int h)
@@ -978,43 +714,10 @@ internal sealed partial class Av1InterPredict
     {
         int subX = plane > 0 ? _seq.SubsamplingX : 0;
         int subY = plane > 0 ? _seq.SubsamplingY : 0;
-        bool directMask = (subX == 0 && subY == 0) || (isInterIntra && !wedgeInterIntra);
-        ushort[] dstPlane = _pic.Planes[plane];
+        T[] dstPlane = _pic.PlanesOf<T>()[plane];
         int dstStride = _pic.PlaneStrides[plane];
-        int maxSample = (1 << bd) - 1;
-        int compShift = 6 + interPostRound;
-
-        for (int r = 0; r < h; r++)
-        {
-            int dstOff = (dstY + r) * dstStride + dstX;
-            int srcOff = r * w;
-            for (int c = 0; c < w; c++)
-            {
-                int m;
-                if (directMask)
-                    m = _mask[r * _maskW + c];
-                else if (subX != 0 && subY == 0)
-                    m = Av1Constants.Round2(_mask[r * _maskW + 2 * c] + _mask[r * _maskW + 2 * c + 1], 1);
-                else if (subX == 0 && subY != 0)
-                    m = Av1Constants.Round2(_mask[(2 * r) * _maskW + c] + _mask[(2 * r + 1) * _maskW + c], 1);
-                else
-                    m = Av1Constants.Round2(
-                        _mask[(2 * r) * _maskW + 2 * c] + _mask[(2 * r) * _maskW + 2 * c + 1] +
-                        _mask[(2 * r + 1) * _maskW + 2 * c] + _mask[(2 * r + 1) * _maskW + 2 * c + 1], 2);
-
-                if (isInterIntra)
-                {
-                    int pred0 = Math.Clamp(Av1Constants.Round2(_pred0[srcOff + c], interPostRound), 0, maxSample);
-                    int pred1 = dstPlane[dstOff + c];
-                    dstPlane[dstOff + c] = (ushort)Av1Constants.Round2(m * pred1 + (64 - m) * pred0, 6);
-                }
-                else
-                {
-                    int val = Av1Constants.Round2(m * _pred0[srcOff + c] + (64 - m) * _pred1[srcOff + c], compShift);
-                    dstPlane[dstOff + c] = (ushort)Math.Clamp(val, 0, maxSample);
-                }
-            }
-        }
+        MaskBlendCore(_mask, _maskW, _pred0, _pred1, dstPlane, dstStride, dstX, dstY, w, h, subX, subY,
+            (1 << bd) - 1, interPostRound, isInterIntra, wedgeInterIntra);
     }
 
     // §7.11.3.15 Distance weights
@@ -1042,19 +745,360 @@ internal sealed partial class Av1InterPredict
         fwdWeight = QuantDistLookup[i * 2 + order];
         bckWeight = QuantDistLookup[i * 2 + (1 - order)];
     }
+}
+
+/// <summary>
+/// The parts of <see cref="Av1InterPredict{T}"/> that hold no per-tile state: the sample-type-generic scalar kernels
+/// (twins of <see cref="Av1InterPredictSimd"/> and the SSSE3 warp), the warp setup and the §7.11.3 tables.
+/// </summary>
+internal static partial class Av1InterPredict
+{
+    /// <summary>
+    /// The general (scaled, or no vector unit) §7.11.3.4 prediction of a w x h block at position (x, y) in 1/1024
+    /// sample with steps (xStep, yStep), every tap clamped to [0, lastX] x [0, lastY]; filter indices already reduced
+    /// for 4-sample blocks. Also the scalar twin of <see cref="PredictUnscaled{T}"/>.
+    /// </summary>
+    internal static void PredictScalar<T>(T[] refBuf, int refStride, int lastX, int lastY, int x, int y, int xStep, int yStep,
+        int w, int h, int hFilter, int vFilter, int interRound0, int interRound1, int[] interBuf, int[] pred) where T : unmanaged
+    {
+        int intermediateHeight = (((h - 1) * yStep + (1 << Av1Constants.ScaleSubpelBits) - 1) >> Av1Constants.ScaleSubpelBits) + 8;
+
+        int yBase = y >> 10;
+        int hFilterBase = hFilter * 128;
+        for (int r = 0; r < intermediateHeight; r++)
+        {
+            int srcRow = Av1Constants.Clip3(0, lastY, yBase + r - 3) * refStride;
+            int interRow = r * w;
+            for (int c = 0; c < w; c++)
+            {
+                int p = x + xStep * c;
+                int phaseOff = hFilterBase + (((p >> 6) & Av1Constants.SubpelMask) << 3);
+                int pInt = (p >> 10) - 3;
+                int s = 0;
+                for (int t = 0; t < 8; t++)
+                    s += SubpelFilters[phaseOff + t] * Px.Get(refBuf[srcRow + Av1Constants.Clip3(0, lastX, pInt + t)]);
+                interBuf[interRow + c] = Av1Constants.Round2(s, interRound0);
+            }
+        }
+
+        int yFrac = y & 1023;
+        int vFilterBase = vFilter * 128;
+        for (int r = 0; r < h; r++)
+        {
+            int p = yFrac + yStep * r;
+            int phaseOff = vFilterBase + (((p >> 6) & Av1Constants.SubpelMask) << 3);
+            int pInt = p >> 10;
+            int dstRow = r * w;
+            for (int c = 0; c < w; c++)
+            {
+                int s = 0;
+                for (int t = 0; t < 8; t++)
+                    s += SubpelFilters[phaseOff + t] * interBuf[(pInt + t) * w + c];
+                pred[dstRow + c] = Av1Constants.Round2(s, interRound1);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Unscaled sub-pixel prediction of a w x h block (w &gt;= 4, not both phases zero) from <paramref name="src"/>, whose
+    /// columns [xInt - 3, xInt + w + 3] exist and whose rows are clamped to [0, lastY]; AVX2 kernels when
+    /// <paramref name="wide"/> (w &gt;= 8), Vector128 ones otherwise.
+    /// </summary>
+    internal static void PredictUnscaled<T>(T[] src, int srcStride, int lastY, int xInt, int yInt, int phaseX, int phaseY,
+        int w, int h, int hFilter, int vFilter, int interRound0, int interRound1, int[] interBuf, int[] pred, bool wide) where T : unmanaged
+    {
+        int fOffH = hFilter * 128 + (phaseX << 3);
+        int fOffV = vFilter * 128 + (phaseY << 3);
+
+        if (phaseX == 0)
+        {
+            int netShift = interRound1 - (7 - interRound0);
+            if (wide)
+                Av1InterPredictSimd.ConvolveVertOnlyInteriorV256(src, srcStride, lastY, xInt, yInt, w, h, SubpelFilters, fOffV, netShift, pred);
+            else
+                Av1InterPredictSimd.ConvolveVertOnlyInteriorV128(src, srcStride, lastY, xInt, yInt, w, h, SubpelFilters, fOffV, netShift, pred);
+        }
+        else if (phaseY == 0)
+        {
+            int postShift = interRound1 - 7; // 4 (8/10-bit single), 2 (12-bit single), or 0 (compound)
+            if (wide)
+                Av1InterPredictSimd.ConvolveHorizInteriorV256(src, srcStride, lastY, xInt, yInt, h, w, SubpelFilters, fOffH, interRound0, postShift, pred);
+            else
+                Av1InterPredictSimd.ConvolveHorizInteriorV128(src, srcStride, lastY, xInt, yInt, h, w, SubpelFilters, fOffH, interRound0, postShift, pred);
+        }
+        else if (wide)
+        {
+            Av1InterPredictSimd.ConvolveHorizInteriorV256(src, srcStride, lastY, xInt, yInt - 3, h + 7, w, SubpelFilters, fOffH, interRound0, 0, interBuf);
+            Av1InterPredictSimd.ConvolveVertIntV256(interBuf, w, h, SubpelFilters, fOffV, interRound1, pred);
+        }
+        else
+        {
+            Av1InterPredictSimd.ConvolveHorizInteriorV128(src, srcStride, lastY, xInt, yInt - 3, h + 7, w, SubpelFilters, fOffH, interRound0, 0, interBuf);
+            Av1InterPredictSimd.ConvolveVertIntV128(interBuf, w, h, SubpelFilters, fOffV, interRound1, pred);
+        }
+    }
+
+    /// <summary>
+    /// Copies the reference rectangle with top-left (x0, y0), <paramref name="cols"/> x <paramref name="rows"/>, into
+    /// <paramref name="edgeBuf"/> (row stride <paramref name="cols"/>), every coordinate clamped to the plane as the
+    /// prediction clamps its taps.
+    /// </summary>
+    internal static void BuildEdgeBlock<T>(T[] refBuf, int refStride, int lastX, int lastY, int x0, int y0, int cols, int rows, T[] edgeBuf) where T : unmanaged
+    {
+        // Columns [left, right) of the rectangle are inside [0, lastX]; the rest repeat the edge sample.
+        int left = Math.Clamp(-x0, 0, cols);
+        int right = Math.Clamp(lastX + 1 - x0, left, cols);
+        Span<T> dst = edgeBuf.AsSpan(0, cols * rows);
+        for (int r = 0; r < rows; r++)
+        {
+            int srcRow = Av1Constants.Clip3(0, lastY, y0 + r) * refStride;
+            Span<T> d = dst.Slice(r * cols, cols);
+            if (right > left)
+                refBuf.AsSpan(srcRow + x0 + left, right - left).CopyTo(d[left..right]);
+            if (left > 0)
+                d[..left].Fill(refBuf[srcRow]);
+            if (right < cols)
+                d[right..].Fill(refBuf[srcRow + lastX]);
+        }
+    }
+
+    /// <summary><c>dst[i] = src[i] &lt;&lt; shift</c>.</summary>
+    internal static void WidenRow<T>(ReadOnlySpan<T> src, Span<int> dst, int shift) where T : unmanaged
+    {
+        int done = Vector128.IsHardwareAccelerated ? WidenRowVector(src, dst, shift) : 0;
+        WidenRowScalar(src, dst, shift, done);
+    }
+
+    internal static void WidenRowScalar<T>(ReadOnlySpan<T> src, Span<int> dst, int shift, int start) where T : unmanaged
+    {
+        for (int c = start; c < src.Length; c++)
+            dst[c] = Px.Get(src[c]) << shift;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    internal static int WidenRowVector<T>(ReadOnlySpan<T> src, Span<int> dst, int shift) where T : unmanaged
+    {
+        int c = 0;
+        for (; c + 8 <= src.Length; c += 8)
+        {
+            var v = Px.Load8U16(ref MemoryMarshal.GetReference(src.Slice(c, 8)));
+            Vector128.ShiftLeft(Vector128.WidenLower(v).AsInt32(), shift).CopyTo(dst.Slice(c, 4));
+            Vector128.ShiftLeft(Vector128.WidenUpper(v).AsInt32(), shift).CopyTo(dst.Slice(c + 4, 4));
+        }
+        return c;
+    }
+
+    /// <summary>Scalar twin of <see cref="Av1InterPredictSimd.WriteSingleV256{T}"/>: clamp each prediction to a sample.</summary>
+    internal static void WriteSingleScalar<T>(int[] pred0, T[] dstPlane, int dstStride, int x, int y, int w, int h, int maxSample) where T : unmanaged
+    {
+        for (int r = 0; r < h; r++)
+        {
+            int dstOff = (y + r) * dstStride + x;
+            int srcOff = r * w;
+            for (int c = 0; c < w; c++)
+                dstPlane[dstOff + c] = Px.Make<T>(Math.Clamp(pred0[srcOff + c], 0, maxSample));
+        }
+    }
+
+    /// <summary>Scalar twin of <see cref="Av1InterPredictSimd.BlendAvgV256{T}"/>: the compound average.</summary>
+    internal static void BlendAvgScalar<T>(int[] pred0, int[] pred1, T[] dstPlane, int dstStride, int x, int y, int w, int h, int shift, int maxSample) where T : unmanaged
+    {
+        for (int r = 0; r < h; r++)
+        {
+            int dstOff = (y + r) * dstStride + x;
+            int srcOff = r * w;
+            for (int c = 0; c < w; c++)
+                dstPlane[dstOff + c] = Px.Make<T>(Math.Clamp(Av1Constants.Round2(pred0[srcOff + c] + pred1[srcOff + c], shift), 0, maxSample));
+        }
+    }
+
+    /// <summary>Scalar twin of <see cref="Av1InterPredictSimd.BlendDistV256{T}"/>: the distance-weighted compound.</summary>
+    internal static void BlendDistScalar<T>(int[] pred0, int[] pred1, T[] dstPlane, int dstStride, int x, int y, int w, int h, int fwdWeight, int bckWeight, int shift, int maxSample) where T : unmanaged
+    {
+        for (int r = 0; r < h; r++)
+        {
+            int dstOff = (y + r) * dstStride + x;
+            int srcOff = r * w;
+            for (int c = 0; c < w; c++)
+            {
+                int val = Av1Constants.Round2(fwdWeight * pred0[srcOff + c] + bckWeight * pred1[srcOff + c], shift);
+                dstPlane[dstOff + c] = Px.Make<T>(Math.Clamp(val, 0, maxSample));
+            }
+        }
+    }
+
+    /// <summary>
+    /// The OBMC blend of §7.11.3.10: the overlapping prediction <paramref name="obmcPred"/> (predW x predH) into the
+    /// plane at (predX, predY), weighted by the mask of its rows (pass 0, above) or columns (pass 1, left).
+    /// </summary>
+    internal static void ObmcBlend<T>(int[] obmcPred, byte[] mask, int pass, T[] dstPlane, int dstStride,
+        int predX, int predY, int predW, int predH, int maxSample) where T : unmanaged
+    {
+        for (int i = 0; i < predH; i++)
+        {
+            int dstOff = (predY + i) * dstStride + predX;
+            int srcOff = i * predW;
+            for (int j = 0; j < predW; j++)
+            {
+                int m = pass == 0 ? mask[i] : mask[j];
+                int op = Math.Clamp(obmcPred[srcOff + j], 0, maxSample);
+                dstPlane[dstOff + j] = Px.Make<T>(Av1Constants.Round2(m * Px.Get(dstPlane[dstOff + j]) + (64 - m) * op, 6));
+            }
+        }
+    }
+
+    /// <summary>
+    /// The mask blend of §7.11.3.14 into the plane at (dstX, dstY): InterIntra (the plane holds the intra prediction)
+    /// or masked compound, the mask (row stride <paramref name="maskW"/>) subsampled to the plane.
+    /// </summary>
+    internal static void MaskBlendCore<T>(byte[] mask, int maskW, int[] pred0, int[] pred1, T[] dstPlane, int dstStride,
+        int dstX, int dstY, int w, int h, int subX, int subY, int maxSample, int interPostRound, bool isInterIntra, bool wedgeInterIntra) where T : unmanaged
+    {
+        bool directMask = (subX == 0 && subY == 0) || (isInterIntra && !wedgeInterIntra);
+        int compShift = 6 + interPostRound;
+
+        for (int r = 0; r < h; r++)
+        {
+            int dstOff = (dstY + r) * dstStride + dstX;
+            int srcOff = r * w;
+            for (int c = 0; c < w; c++)
+            {
+                int m;
+                if (directMask)
+                    m = mask[r * maskW + c];
+                else if (subX != 0 && subY == 0)
+                    m = Av1Constants.Round2(mask[r * maskW + 2 * c] + mask[r * maskW + 2 * c + 1], 1);
+                else if (subX == 0 && subY != 0)
+                    m = Av1Constants.Round2(mask[(2 * r) * maskW + c] + mask[(2 * r + 1) * maskW + c], 1);
+                else
+                    m = Av1Constants.Round2(
+                        mask[(2 * r) * maskW + 2 * c] + mask[(2 * r) * maskW + 2 * c + 1] +
+                        mask[(2 * r + 1) * maskW + 2 * c] + mask[(2 * r + 1) * maskW + 2 * c + 1], 2);
+
+                if (isInterIntra)
+                {
+                    int p0 = Math.Clamp(Av1Constants.Round2(pred0[srcOff + c], interPostRound), 0, maxSample);
+                    int p1 = Px.Get(dstPlane[dstOff + c]);
+                    dstPlane[dstOff + c] = Px.Make<T>(Av1Constants.Round2(m * p1 + (64 - m) * p0, 6));
+                }
+                else
+                {
+                    int val = Av1Constants.Round2(m * pred0[srcOff + c] + (64 - m) * pred1[srcOff + c], compShift);
+                    dstPlane[dstOff + c] = Px.Make<T>(Math.Clamp(val, 0, maxSample));
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Scalar block warp of 8×8 block (i8, j8) (§7.11.3.5 after the setup): every tap clamped to [0, lastX] x
+    /// [0, lastY]; <paramref name="warpInter"/> holds 15 * 8 entries. Twin of <see cref="BlockWarpSsse3{T}"/>.
+    /// </summary>
+    internal static void BlockWarpScalar<T>(T[] refBuf, int refStride, int lastX, int lastY, int ix4, int sx4, int iy4, int sy4,
+        int alpha, int beta, int gamma, int delta, int i8, int j8, int w, int h, int interRound0, int interRound1,
+        int[] warpInter, int[] pred) where T : unmanaged
+    {
+        for (int i1 = -7; i1 < 8; i1++)
+        {
+            int srcRow = Av1Constants.Clip3(0, lastY, iy4 + i1) * refStride;
+            int interRow = (i1 + 7) * 8;
+            for (int i2 = -4; i2 < 4; i2++)
+            {
+                int sx = sx4 + alpha * i2 + beta * i1;
+                int offs = Av1Constants.Clip3(0, 192, Av1Constants.Round2(sx, Av1Constants.WarpedDiffPrecBits) + Av1Constants.WarpedPixelPrecShifts);
+                int fOff = offs << 3;
+                int xBase = ix4 + i2 - 3;
+                int s = 0;
+                for (int i3 = 0; i3 < 8; i3++)
+                    s += WarpedFilters[fOff + i3] * Px.Get(refBuf[srcRow + Av1Constants.Clip3(0, lastX, xBase + i3)]);
+                warpInter[interRow + (i2 + 4)] = Av1Constants.Round2(s, interRound0);
+            }
+        }
+
+        int rLimit = Math.Min(4, h - i8 * 8 - 4);
+        int cLimit = Math.Min(4, w - j8 * 8 - 4);
+        for (int i1 = -4; i1 < rLimit; i1++)
+        {
+            int dstRow = (i8 * 8 + i1 + 4) * w + j8 * 8 + 4;
+            for (int i2 = -4; i2 < cLimit; i2++)
+            {
+                int sy = sy4 + gamma * i2 + delta * i1;
+                int offs = Av1Constants.Clip3(0, 192, Av1Constants.Round2(sy, Av1Constants.WarpedDiffPrecBits) + Av1Constants.WarpedPixelPrecShifts);
+                int fOff = offs << 3;
+                int s = 0;
+                for (int i3 = 0; i3 < 8; i3++)
+                    s += WarpedFilters[fOff + i3] * warpInter[(i1 + i3 + 4) * 8 + (i2 + 4)];
+                pred[dstRow + i2] = Av1Constants.Round2(s, interRound1);
+            }
+        }
+    }
+
+    // §7.11.3.6 Setup shear process
+    internal static bool SetupShear(ReadOnlySpan<int> warpParams, out int alpha, out int beta, out int gamma, out int delta)
+    {
+        if (warpParams[2] == 0)
+        {
+            alpha = beta = gamma = delta = 0;
+            return false;
+        }
+        int alpha0 = Av1Constants.Clip3(-32768, 32767, warpParams[2] - (1 << Av1Constants.WarpedModelPrecBits));
+        int beta0 = Av1Constants.Clip3(-32768, 32767, warpParams[3]);
+        ResolveDivisor(warpParams[2], out int divShift, out int divFactor);
+
+        long v = (long)warpParams[4] << Av1Constants.WarpedModelPrecBits;
+        int gamma0 = (int)Av1Constants.Clip3(-32768L, 32767L, Av1Constants.Round2Signed(v * divFactor, divShift));
+        long w = (long)warpParams[3] * warpParams[4];
+        int delta0 = (int)Av1Constants.Clip3(-32768L, 32767L,
+            warpParams[5] - Av1Constants.Round2Signed(w * divFactor, divShift) - (1 << Av1Constants.WarpedModelPrecBits));
+
+        alpha = Av1Constants.Round2Signed(alpha0, Av1Constants.WarpParamReduceBits) << Av1Constants.WarpParamReduceBits;
+        beta = Av1Constants.Round2Signed(beta0, Av1Constants.WarpParamReduceBits) << Av1Constants.WarpParamReduceBits;
+        gamma = Av1Constants.Round2Signed(gamma0, Av1Constants.WarpParamReduceBits) << Av1Constants.WarpParamReduceBits;
+        delta = Av1Constants.Round2Signed(delta0, Av1Constants.WarpParamReduceBits) << Av1Constants.WarpParamReduceBits;
+
+        if (4 * Math.Abs(alpha) + 7 * Math.Abs(beta) >= (1 << Av1Constants.WarpedModelPrecBits))
+            return false;
+        if (4 * Math.Abs(gamma) + 4 * Math.Abs(delta) >= (1 << Av1Constants.WarpedModelPrecBits))
+            return false;
+        return true;
+    }
+
+    // §7.11.3.7 Resolve divisor process
+    internal static void ResolveDivisor(long d, out int divShift, out int divFactor)
+    {
+        long absD = Math.Abs(d);
+        int n = Av1Constants.FloorLog2(absD);
+        long e = absD - (1L << n);
+        int f = n > Av1Constants.DivLutBits
+            ? (int)Av1Constants.Round2(e, n - Av1Constants.DivLutBits)
+            : (int)(e << (Av1Constants.DivLutBits - n));
+        divShift = n + Av1Constants.DivLutPrecBits;
+        divFactor = d < 0 ? -DivLut[f] : DivLut[f];
+    }
+
+    internal static long LsProduct(long a, long b) => ((a * b) >> 2) + (a + b);
+
+    internal static byte[] GetObmcMask(int length) => length switch
+    {
+        2 => ObmcMask2,
+        4 => ObmcMask4,
+        8 => ObmcMask8,
+        16 => ObmcMask16,
+        _ => ObmcMask32,
+    };
 
     // Static tables (§7.11.3)
-    private static readonly byte[] ObmcMask2 = [45, 64];
-    private static readonly byte[] ObmcMask4 = [39, 50, 59, 64];
-    private static readonly byte[] ObmcMask8 = [36, 42, 48, 53, 57, 61, 64, 64];
-    private static readonly byte[] ObmcMask16 = [34, 37, 40, 43, 46, 49, 52, 54, 56, 58, 60, 61, 64, 64, 64, 64];
-    private static readonly byte[] ObmcMask32 =
+    internal static readonly byte[] ObmcMask2 = [45, 64];
+    internal static readonly byte[] ObmcMask4 = [39, 50, 59, 64];
+    internal static readonly byte[] ObmcMask8 = [36, 42, 48, 53, 57, 61, 64, 64];
+    internal static readonly byte[] ObmcMask16 = [34, 37, 40, 43, 46, 49, 52, 54, 56, 58, 60, 61, 64, 64, 64, 64];
+    internal static readonly byte[] ObmcMask32 =
     [
         33, 35, 36, 38, 40, 41, 43, 44, 45, 47, 48, 50, 51, 52, 53, 55,
         56, 57, 58, 59, 60, 60, 61, 62, 64, 64, 64, 64, 64, 64, 64, 64,
     ];
 
-    private static readonly byte[] IiWeights1d =
+    internal static readonly byte[] IiWeights1d =
     [
         60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32,
         31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 22, 21, 20, 19, 19, 18, 18, 17, 16,
@@ -1065,24 +1109,24 @@ internal sealed partial class Av1InterPredict
          1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
     ];
 
-    private static readonly int[] QuantDistWeight = [2, 3, 2, 5, 2, 7, 1, Av1Constants.MaxFrameDistance];
-    private static readonly int[] QuantDistLookup = [9, 7, 11, 5, 12, 4, 13, 3];
+    internal static readonly int[] QuantDistWeight = [2, 3, 2, 5, 2, 7, 1, Av1Constants.MaxFrameDistance];
+    internal static readonly int[] QuantDistLookup = [9, 7, 11, 5, 12, 4, 13, 3];
 
-    private static readonly byte[] WedgeMasterObliqueOdd =
+    internal static readonly byte[] WedgeMasterObliqueOdd =
     [
         0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
         0,0,0,0,0,0,0,0,0,0,0,0,1,2,6,18,
         37,53,60,63,64,64,64,64,64,64,64,64,64,64,64,64,
         64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
     ];
-    private static readonly byte[] WedgeMasterObliqueEven =
+    internal static readonly byte[] WedgeMasterObliqueEven =
     [
         0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
         0,0,0,0,0,0,0,0,0,0,0,0,1,4,11,27,
         46,58,62,63,64,64,64,64,64,64,64,64,64,64,64,64,
         64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
     ];
-    private static readonly byte[] WedgeMasterVertical =
+    internal static readonly byte[] WedgeMasterVertical =
     [
         0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
         0,0,0,0,0,0,0,0,0,0,0,0,0,2,7,21,
@@ -1090,7 +1134,7 @@ internal sealed partial class Av1InterPredict
         64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,
     ];
 
-    private static readonly byte[,,] WedgeCodebook =
+    internal static readonly byte[,,] WedgeCodebook =
     {
         {
             { Av1Constants.WedgeOblique27, 4, 4 }, { Av1Constants.WedgeOblique63, 4, 4 },
@@ -1124,7 +1168,7 @@ internal sealed partial class Av1InterPredict
         },
     };
 
-    private static readonly byte[]?[] WedgeMasks = BuildWedgeMaskTable();
+    internal static readonly byte[]?[] WedgeMasks = BuildWedgeMaskTable();
 
     private static byte[]?[] BuildWedgeMaskTable()
     {

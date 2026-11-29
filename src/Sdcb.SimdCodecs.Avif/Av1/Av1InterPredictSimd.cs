@@ -7,7 +7,9 @@ namespace Sdcb.SimdCodecs.Avif.Av1;
 /// <summary>
 /// AVX2 (<see cref="Vector256{T}"/>, 8-wide) and <see cref="Vector128{T}"/> (4-wide) kernels for
 /// AV1 Inter prediction (§7.11.3): unscaled copy, 1D horizontal/vertical, 2D separable 8-tap subpel
-/// interpolation, and single/compound output blending. Bit-exact with scalar <see cref="Av1InterPredict"/>.
+/// interpolation, and single/compound output blending. Bit-exact with the scalar code of <see cref="Av1InterPredict"/>.
+/// Generic over the plane sample type <c>T</c> (byte or ushort, see <see cref="Px"/>): samples widen to 32-bit lanes
+/// on load and narrow from clamped 32-bit lanes on store, so both instantiations do the same arithmetic.
 /// </summary>
 /// <remarks>
 /// Range proof for the pointer accesses (the caller, <c>Av1InterPredict</c>, establishes every premise):
@@ -25,28 +27,23 @@ namespace Sdcb.SimdCodecs.Avif.Av1;
 internal static class Av1InterPredictSimd
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void Store8U16FromI32V256(Vector256<int> sum, Vector256<int> vZero, Vector256<int> vMax, ushort* dst)
-    {
-        Vector256<int> clamped = Vector256.Min(vMax, Vector256.Max(vZero, sum));
-        Vector256<ushort> packed = Avx2.PackUnsignedSaturate(clamped, clamped);
-        Vector256<ulong> perm = Avx2.Permute4x64(packed.AsUInt64(), 0b11_01_10_00);
-        Vector128.Store(perm.GetLower().AsUInt16(), dst);
-    }
+    private static void Store8FromI32V256<T>(Vector256<int> sum, Vector256<int> vZero, Vector256<int> vMax, ref T dst) where T : unmanaged =>
+        Px.Store8V256(ref dst, Vector256.Min(vMax, Vector256.Max(vZero, sum)));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void Store4U16FromI32V128(Vector128<int> sum, Vector128<int> vZero, Vector128<int> vMax, ushort* dst)
-    {
-        Vector128<int> clamped = Vector128.Min(vMax, Vector128.Max(vZero, sum));
-        Vector128<ushort> packed = Vector128.Narrow(clamped.AsUInt32(), clamped.AsUInt32());
-        *(ulong*)dst = packed.AsUInt64().GetElement(0);
-    }
+    private static void Store4FromI32V128<T>(Vector128<int> sum, Vector128<int> vZero, Vector128<int> vMax, ref T dst) where T : unmanaged =>
+        Px.Store4(ref dst, Vector128.Min(vMax, Vector128.Max(vZero, sum)));
 
-    // ==================== Unscaled Horizontal Filter (refBuf[ushort] -> dst[int]) ====================
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T Clamp<T>(int v, int maxSample) where T : unmanaged =>
+        Px.Make<T>(v < 0 ? 0 : v > maxSample ? maxSample : v);
+
+    // ==================== Unscaled Horizontal Filter (refBuf[T] -> dst[int]) ====================
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void ConvolveHorizInteriorV256(
-        ushort[] refBuf, int refStride, int lastY, int xInt, int yStart, int rows, int w,
-        short[] filters, int fOff, int round0, int postShift, int[] dst)
+    internal static unsafe void ConvolveHorizInteriorV256<T>(
+        T[] refBuf, int refStride, int lastY, int xInt, int yStart, int rows, int w,
+        short[] filters, int fOff, int round0, int postShift, int[] dst) where T : unmanaged
     {
         // In range by the class remarks: xInt - 3 >= 0, xInt + w + 3 <= lastX, rows * w <= dst.Length.
         int tStart = 0;
@@ -60,7 +57,7 @@ internal static class Av1InterPredictSimd
         for (int t = tStart; t < tEnd; t++)
             taps[t] = filters[fOff + t];
 
-        fixed (ushort* refBase = refBuf)
+        fixed (T* refBase = refBuf)
         fixed (int* dstBase = dst)
         {
             for (int r = 0; r < rows; r++)
@@ -68,15 +65,15 @@ internal static class Av1InterPredictSimd
                 int sy = yStart + r;
                 if (sy < 0) sy = 0;
                 else if (sy > lastY) sy = lastY;
-                ushort* srcRow = refBase + sy * refStride + (xInt - 3);
+                T* srcRow = refBase + sy * refStride + (xInt - 3);
                 int* dstRow = dstBase + r * w;
 
                 int c = 0;
                 for (; c + 8 <= w; c += 8)
                 {
-                    Vector256<int> acc = Avx2.ConvertToVector256Int32(srcRow + c + tStart) * Vector256.Create(taps[tStart]);
+                    Vector256<int> acc = Px.Load8V256(ref srcRow[c + tStart]) * Vector256.Create(taps[tStart]);
                     for (int t = tStart + 1; t < tEnd; t++)
-                        acc += Avx2.ConvertToVector256Int32(srcRow + c + t) * Vector256.Create(taps[t]);
+                        acc += Px.Load8V256(ref srcRow[c + t]) * Vector256.Create(taps[t]);
                     Vector256<int> v = Vector256.ShiftRightArithmetic(acc + vRnd0, round0);
                     if (postShift > 0)
                         v = Vector256.ShiftRightArithmetic(v + vPostRnd, postShift);
@@ -85,9 +82,9 @@ internal static class Av1InterPredictSimd
                 if (c + 4 <= w)
                 {
                     Vector128<int> vRnd0_128 = vRnd0.GetLower();
-                    Vector128<int> acc = Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)(srcRow + c + tStart)).AsUInt16()).AsInt32() * Vector128.Create(taps[tStart]);
+                    Vector128<int> acc = Px.Load4(ref srcRow[c + tStart]) * Vector128.Create(taps[tStart]);
                     for (int t = tStart + 1; t < tEnd; t++)
-                        acc += Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)(srcRow + c + t)).AsUInt16()).AsInt32() * Vector128.Create(taps[t]);
+                        acc += Px.Load4(ref srcRow[c + t]) * Vector128.Create(taps[t]);
                     Vector128<int> v = Vector128.ShiftRightArithmetic(acc + vRnd0_128, round0);
                     if (postShift > 0)
                         v = Vector128.ShiftRightArithmetic(v + vPostRnd.GetLower(), postShift);
@@ -98,7 +95,7 @@ internal static class Av1InterPredictSimd
                 {
                     int acc = 0;
                     for (int t = tStart; t < tEnd; t++)
-                        acc += taps[t] * srcRow[c + t];
+                        acc += taps[t] * Px.Get(srcRow[c + t]);
                     int v = (acc + (1 << (round0 - 1))) >> round0;
                     if (postShift > 0)
                         v = (v + (1 << (postShift - 1))) >> postShift;
@@ -109,9 +106,9 @@ internal static class Av1InterPredictSimd
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void ConvolveHorizInteriorV128(
-        ushort[] refBuf, int refStride, int lastY, int xInt, int yStart, int rows, int w,
-        short[] filters, int fOff, int round0, int postShift, int[] dst)
+    internal static unsafe void ConvolveHorizInteriorV128<T>(
+        T[] refBuf, int refStride, int lastY, int xInt, int yStart, int rows, int w,
+        short[] filters, int fOff, int round0, int postShift, int[] dst) where T : unmanaged
     {
         int tStart = 0;
         while (tStart < 8 && filters[fOff + tStart] == 0) tStart++;
@@ -124,7 +121,7 @@ internal static class Av1InterPredictSimd
         for (int t = tStart; t < tEnd; t++)
             taps[t] = filters[fOff + t];
 
-        fixed (ushort* refBase = refBuf)
+        fixed (T* refBase = refBuf)
         fixed (int* dstBase = dst)
         {
             for (int r = 0; r < rows; r++)
@@ -132,15 +129,15 @@ internal static class Av1InterPredictSimd
                 int sy = yStart + r;
                 if (sy < 0) sy = 0;
                 else if (sy > lastY) sy = lastY;
-                ushort* srcRow = refBase + sy * refStride + (xInt - 3);
+                T* srcRow = refBase + sy * refStride + (xInt - 3);
                 int* dstRow = dstBase + r * w;
 
                 int c = 0;
                 for (; c + 4 <= w; c += 4)
                 {
-                    Vector128<int> acc = Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)(srcRow + c + tStart)).AsUInt16()).AsInt32() * Vector128.Create(taps[tStart]);
+                    Vector128<int> acc = Px.Load4(ref srcRow[c + tStart]) * Vector128.Create(taps[tStart]);
                     for (int t = tStart + 1; t < tEnd; t++)
-                        acc += Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)(srcRow + c + t)).AsUInt16()).AsInt32() * Vector128.Create(taps[t]);
+                        acc += Px.Load4(ref srcRow[c + t]) * Vector128.Create(taps[t]);
                     Vector128<int> v = Vector128.ShiftRightArithmetic(acc + vRnd0, round0);
                     if (postShift > 0)
                         v = Vector128.ShiftRightArithmetic(v + vPostRnd, postShift);
@@ -150,7 +147,7 @@ internal static class Av1InterPredictSimd
                 {
                     int acc = 0;
                     for (int t = tStart; t < tEnd; t++)
-                        acc += taps[t] * srcRow[c + t];
+                        acc += taps[t] * Px.Get(srcRow[c + t]);
                     int v = (acc + (1 << (round0 - 1))) >> round0;
                     if (postShift > 0)
                         v = (v + (1 << (postShift - 1))) >> postShift;
@@ -248,12 +245,12 @@ internal static class Av1InterPredictSimd
         }
     }
 
-    // ==================== Unscaled Vertical-Only Filter (refBuf[ushort] -> pred[int]) ====================
+    // ==================== Unscaled Vertical-Only Filter (refBuf[T] -> pred[int]) ====================
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void ConvolveVertOnlyInteriorV256(
-        ushort[] refBuf, int refStride, int lastY, int xInt, int yInt, int w, int h,
-        short[] filters, int fOff, int shift, int[] pred)
+    internal static unsafe void ConvolveVertOnlyInteriorV256<T>(
+        T[] refBuf, int refStride, int lastY, int xInt, int yInt, int w, int h,
+        short[] filters, int fOff, int shift, int[] pred) where T : unmanaged
     {
         // In range by the class remarks: xInt >= 0, xInt + w - 1 <= lastX, rows clamped to [0, lastY].
         int tStart = 0;
@@ -267,7 +264,7 @@ internal static class Av1InterPredictSimd
         for (int t = tStart; t < tEnd; t++)
             taps[t] = filters[fOff + t];
 
-        fixed (ushort* refBase = refBuf)
+        fixed (T* refBase = refBuf)
         fixed (int* dstBase = pred)
         {
             for (int r = 0; r < h; r++)
@@ -284,16 +281,16 @@ internal static class Av1InterPredictSimd
                 int c = 0;
                 for (; c + 8 <= w; c += 8)
                 {
-                    Vector256<int> acc = Avx2.ConvertToVector256Int32(refBase + rowOffs[tStart] + c) * Vector256.Create(taps[tStart]);
+                    Vector256<int> acc = Px.Load8V256(ref refBase[rowOffs[tStart] + c]) * Vector256.Create(taps[tStart]);
                     for (int t = tStart + 1; t < tEnd; t++)
-                        acc += Avx2.ConvertToVector256Int32(refBase + rowOffs[t] + c) * Vector256.Create(taps[t]);
+                        acc += Px.Load8V256(ref refBase[rowOffs[t] + c]) * Vector256.Create(taps[t]);
                     Vector256.Store(Vector256.ShiftRightArithmetic(acc + vRnd, shift), dstRow + c);
                 }
                 if (c + 4 <= w)
                 {
-                    Vector128<int> acc = Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)(refBase + rowOffs[tStart] + c)).AsUInt16()).AsInt32() * Vector128.Create(taps[tStart]);
+                    Vector128<int> acc = Px.Load4(ref refBase[rowOffs[tStart] + c]) * Vector128.Create(taps[tStart]);
                     for (int t = tStart + 1; t < tEnd; t++)
-                        acc += Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)(refBase + rowOffs[t] + c)).AsUInt16()).AsInt32() * Vector128.Create(taps[t]);
+                        acc += Px.Load4(ref refBase[rowOffs[t] + c]) * Vector128.Create(taps[t]);
                     Vector128.Store(Vector128.ShiftRightArithmetic(acc + vRnd.GetLower(), shift), dstRow + c);
                     c += 4;
                 }
@@ -301,7 +298,7 @@ internal static class Av1InterPredictSimd
                 {
                     int acc = 0;
                     for (int t = tStart; t < tEnd; t++)
-                        acc += taps[t] * refBase[rowOffs[t] + c];
+                        acc += taps[t] * Px.Get(refBase[rowOffs[t] + c]);
                     dstRow[c] = (acc + (1 << (shift - 1))) >> shift;
                 }
             }
@@ -309,9 +306,9 @@ internal static class Av1InterPredictSimd
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void ConvolveVertOnlyInteriorV128(
-        ushort[] refBuf, int refStride, int lastY, int xInt, int yInt, int w, int h,
-        short[] filters, int fOff, int shift, int[] pred)
+    internal static unsafe void ConvolveVertOnlyInteriorV128<T>(
+        T[] refBuf, int refStride, int lastY, int xInt, int yInt, int w, int h,
+        short[] filters, int fOff, int shift, int[] pred) where T : unmanaged
     {
         int tStart = 0;
         while (tStart < 8 && filters[fOff + tStart] == 0) tStart++;
@@ -324,7 +321,7 @@ internal static class Av1InterPredictSimd
         for (int t = tStart; t < tEnd; t++)
             taps[t] = filters[fOff + t];
 
-        fixed (ushort* refBase = refBuf)
+        fixed (T* refBase = refBuf)
         fixed (int* dstBase = pred)
         {
             for (int r = 0; r < h; r++)
@@ -341,16 +338,16 @@ internal static class Av1InterPredictSimd
                 int c = 0;
                 for (; c + 4 <= w; c += 4)
                 {
-                    Vector128<int> acc = Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)(refBase + rowOffs[tStart] + c)).AsUInt16()).AsInt32() * Vector128.Create(taps[tStart]);
+                    Vector128<int> acc = Px.Load4(ref refBase[rowOffs[tStart] + c]) * Vector128.Create(taps[tStart]);
                     for (int t = tStart + 1; t < tEnd; t++)
-                        acc += Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)(refBase + rowOffs[t] + c)).AsUInt16()).AsInt32() * Vector128.Create(taps[t]);
+                        acc += Px.Load4(ref refBase[rowOffs[t] + c]) * Vector128.Create(taps[t]);
                     Vector128.Store(Vector128.ShiftRightArithmetic(acc + vRnd, shift), dstRow + c);
                 }
                 for (; c < w; c++)
                 {
                     int acc = 0;
                     for (int t = tStart; t < tEnd; t++)
-                        acc += taps[t] * refBase[rowOffs[t] + c];
+                        acc += taps[t] * Px.Get(refBase[rowOffs[t] + c]);
                     dstRow[c] = (acc + (1 << (shift - 1))) >> shift;
                 }
             }
@@ -360,68 +357,62 @@ internal static class Av1InterPredictSimd
     // ==================== Output Single / Compound Blends ====================
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void WriteSingleV256(int[] pred0, ushort[] dstPlane, int dstStride, int x, int y, int w, int h, int maxSample)
+    internal static unsafe void WriteSingleV256<T>(int[] pred0, T[] dstPlane, int dstStride, int x, int y, int w, int h, int maxSample) where T : unmanaged
     {
         Vector256<int> vZero = Vector256<int>.Zero;
         Vector256<int> vMax = Vector256.Create(maxSample);
         fixed (int* p0Base = pred0)
-        fixed (ushort* dstBase = dstPlane)
+        fixed (T* dstBase = dstPlane)
         {
             for (int r = 0; r < h; r++)
             {
                 int* p0 = p0Base + r * w;
-                ushort* dst = dstBase + (y + r) * dstStride + x;
+                T* dst = dstBase + (y + r) * dstStride + x;
                 int c = 0;
                 for (; c + 8 <= w; c += 8)
-                    Store8U16FromI32V256(Vector256.Load(p0 + c), vZero, vMax, dst + c);
+                    Store8FromI32V256(Vector256.Load(p0 + c), vZero, vMax, ref dst[c]);
                 for (; c + 4 <= w; c += 4)
-                    Store4U16FromI32V128(Vector128.Load(p0 + c), vZero.GetLower(), vMax.GetLower(), dst + c);
+                    Store4FromI32V128(Vector128.Load(p0 + c), vZero.GetLower(), vMax.GetLower(), ref dst[c]);
                 for (; c < w; c++)
-                {
-                    int v = p0[c];
-                    dst[c] = (ushort)(v < 0 ? 0 : v > maxSample ? maxSample : v);
-                }
+                    dst[c] = Clamp<T>(p0[c], maxSample);
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void BlendAvgV256(int[] pred0, int[] pred1, ushort[] dstPlane, int dstStride, int x, int y, int w, int h, int shift, int maxSample)
+    internal static unsafe void BlendAvgV256<T>(int[] pred0, int[] pred1, T[] dstPlane, int dstStride, int x, int y, int w, int h, int shift, int maxSample) where T : unmanaged
     {
         Vector256<int> vZero = Vector256<int>.Zero;
         Vector256<int> vMax = Vector256.Create(maxSample);
         Vector256<int> vRnd = Vector256.Create(1 << (shift - 1));
         fixed (int* p0Base = pred0)
         fixed (int* p1Base = pred1)
-        fixed (ushort* dstBase = dstPlane)
+        fixed (T* dstBase = dstPlane)
         {
             for (int r = 0; r < h; r++)
             {
                 int* p0 = p0Base + r * w;
                 int* p1 = p1Base + r * w;
-                ushort* dst = dstBase + (y + r) * dstStride + x;
+                T* dst = dstBase + (y + r) * dstStride + x;
                 int c = 0;
                 for (; c + 8 <= w; c += 8)
                 {
                     Vector256<int> v = Vector256.ShiftRightArithmetic(Vector256.Load(p0 + c) + Vector256.Load(p1 + c) + vRnd, shift);
-                    Store8U16FromI32V256(v, vZero, vMax, dst + c);
+                    Store8FromI32V256(v, vZero, vMax, ref dst[c]);
                 }
                 for (; c + 4 <= w; c += 4)
                 {
                     Vector128<int> v = Vector128.ShiftRightArithmetic(Vector128.Load(p0 + c) + Vector128.Load(p1 + c) + vRnd.GetLower(), shift);
-                    Store4U16FromI32V128(v, vZero.GetLower(), vMax.GetLower(), dst + c);
+                    Store4FromI32V128(v, vZero.GetLower(), vMax.GetLower(), ref dst[c]);
                 }
                 for (; c < w; c++)
-                {
-                    int v = (p0[c] + p1[c] + (1 << (shift - 1))) >> shift;
-                    dst[c] = (ushort)(v < 0 ? 0 : v > maxSample ? maxSample : v);
-                }
+                    dst[c] = Clamp<T>((p0[c] + p1[c] + (1 << (shift - 1))) >> shift, maxSample);
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void BlendDistV256(int[] pred0, int[] pred1, ushort[] dstPlane, int dstStride, int x, int y, int w, int h, int fwdW, int bckW, int shift, int maxSample)
+    internal static unsafe void BlendDistV256<T>(int[] pred0, int[] pred1, T[] dstPlane, int dstStride, int x, int y, int w, int h, int fwdW, int bckW, int shift, int maxSample) where T : unmanaged
     {
         Vector256<int> vZero = Vector256<int>.Zero;
         Vector256<int> vMax = Vector256.Create(maxSample);
@@ -430,89 +421,80 @@ internal static class Av1InterPredictSimd
         Vector256<int> vRnd = Vector256.Create(1 << (shift - 1));
         fixed (int* p0Base = pred0)
         fixed (int* p1Base = pred1)
-        fixed (ushort* dstBase = dstPlane)
+        fixed (T* dstBase = dstPlane)
         {
             for (int r = 0; r < h; r++)
             {
                 int* p0 = p0Base + r * w;
                 int* p1 = p1Base + r * w;
-                ushort* dst = dstBase + (y + r) * dstStride + x;
+                T* dst = dstBase + (y + r) * dstStride + x;
                 int c = 0;
                 for (; c + 8 <= w; c += 8)
                 {
                     Vector256<int> v = Vector256.ShiftRightArithmetic(vFwd * Vector256.Load(p0 + c) + vBck * Vector256.Load(p1 + c) + vRnd, shift);
-                    Store8U16FromI32V256(v, vZero, vMax, dst + c);
+                    Store8FromI32V256(v, vZero, vMax, ref dst[c]);
                 }
                 for (; c + 4 <= w; c += 4)
                 {
                     Vector128<int> v = Vector128.ShiftRightArithmetic(vFwd.GetLower() * Vector128.Load(p0 + c) + vBck.GetLower() * Vector128.Load(p1 + c) + vRnd.GetLower(), shift);
-                    Store4U16FromI32V128(v, vZero.GetLower(), vMax.GetLower(), dst + c);
+                    Store4FromI32V128(v, vZero.GetLower(), vMax.GetLower(), ref dst[c]);
                 }
                 for (; c < w; c++)
-                {
-                    int v = (fwdW * p0[c] + bckW * p1[c] + (1 << (shift - 1))) >> shift;
-                    dst[c] = (ushort)(v < 0 ? 0 : v > maxSample ? maxSample : v);
-                }
+                    dst[c] = Clamp<T>((fwdW * p0[c] + bckW * p1[c] + (1 << (shift - 1))) >> shift, maxSample);
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void WriteSingleV128(int[] pred0, ushort[] dstPlane, int dstStride, int x, int y, int w, int h, int maxSample)
+    internal static unsafe void WriteSingleV128<T>(int[] pred0, T[] dstPlane, int dstStride, int x, int y, int w, int h, int maxSample) where T : unmanaged
     {
         Vector128<int> vZero = Vector128<int>.Zero;
         Vector128<int> vMax = Vector128.Create(maxSample);
         fixed (int* p0Base = pred0)
-        fixed (ushort* dstBase = dstPlane)
+        fixed (T* dstBase = dstPlane)
         {
             for (int r = 0; r < h; r++)
             {
                 int* p0 = p0Base + r * w;
-                ushort* dst = dstBase + (y + r) * dstStride + x;
+                T* dst = dstBase + (y + r) * dstStride + x;
                 int c = 0;
                 for (; c + 4 <= w; c += 4)
-                    Store4U16FromI32V128(Vector128.Load(p0 + c), vZero, vMax, dst + c);
+                    Store4FromI32V128(Vector128.Load(p0 + c), vZero, vMax, ref dst[c]);
                 for (; c < w; c++)
-                {
-                    int v = p0[c];
-                    dst[c] = (ushort)(v < 0 ? 0 : v > maxSample ? maxSample : v);
-                }
+                    dst[c] = Clamp<T>(p0[c], maxSample);
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void BlendAvgV128(int[] pred0, int[] pred1, ushort[] dstPlane, int dstStride, int x, int y, int w, int h, int shift, int maxSample)
+    internal static unsafe void BlendAvgV128<T>(int[] pred0, int[] pred1, T[] dstPlane, int dstStride, int x, int y, int w, int h, int shift, int maxSample) where T : unmanaged
     {
         Vector128<int> vZero = Vector128<int>.Zero;
         Vector128<int> vMax = Vector128.Create(maxSample);
         Vector128<int> vRnd = Vector128.Create(1 << (shift - 1));
         fixed (int* p0Base = pred0)
         fixed (int* p1Base = pred1)
-        fixed (ushort* dstBase = dstPlane)
+        fixed (T* dstBase = dstPlane)
         {
             for (int r = 0; r < h; r++)
             {
                 int* p0 = p0Base + r * w;
                 int* p1 = p1Base + r * w;
-                ushort* dst = dstBase + (y + r) * dstStride + x;
+                T* dst = dstBase + (y + r) * dstStride + x;
                 int c = 0;
                 for (; c + 4 <= w; c += 4)
                 {
                     Vector128<int> v = Vector128.ShiftRightArithmetic(Vector128.Load(p0 + c) + Vector128.Load(p1 + c) + vRnd, shift);
-                    Store4U16FromI32V128(v, vZero, vMax, dst + c);
+                    Store4FromI32V128(v, vZero, vMax, ref dst[c]);
                 }
                 for (; c < w; c++)
-                {
-                    int v = (p0[c] + p1[c] + (1 << (shift - 1))) >> shift;
-                    dst[c] = (ushort)(v < 0 ? 0 : v > maxSample ? maxSample : v);
-                }
+                    dst[c] = Clamp<T>((p0[c] + p1[c] + (1 << (shift - 1))) >> shift, maxSample);
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void BlendDistV128(int[] pred0, int[] pred1, ushort[] dstPlane, int dstStride, int x, int y, int w, int h, int fwdW, int bckW, int shift, int maxSample)
+    internal static unsafe void BlendDistV128<T>(int[] pred0, int[] pred1, T[] dstPlane, int dstStride, int x, int y, int w, int h, int fwdW, int bckW, int shift, int maxSample) where T : unmanaged
     {
         Vector128<int> vZero = Vector128<int>.Zero;
         Vector128<int> vMax = Vector128.Create(maxSample);
@@ -521,24 +503,21 @@ internal static class Av1InterPredictSimd
         Vector128<int> vRnd = Vector128.Create(1 << (shift - 1));
         fixed (int* p0Base = pred0)
         fixed (int* p1Base = pred1)
-        fixed (ushort* dstBase = dstPlane)
+        fixed (T* dstBase = dstPlane)
         {
             for (int r = 0; r < h; r++)
             {
                 int* p0 = p0Base + r * w;
                 int* p1 = p1Base + r * w;
-                ushort* dst = dstBase + (y + r) * dstStride + x;
+                T* dst = dstBase + (y + r) * dstStride + x;
                 int c = 0;
                 for (; c + 4 <= w; c += 4)
                 {
                     Vector128<int> v = Vector128.ShiftRightArithmetic(vFwd * Vector128.Load(p0 + c) + vBck * Vector128.Load(p1 + c) + vRnd, shift);
-                    Store4U16FromI32V128(v, vZero, vMax, dst + c);
+                    Store4FromI32V128(v, vZero, vMax, ref dst[c]);
                 }
                 for (; c < w; c++)
-                {
-                    int v = (fwdW * p0[c] + bckW * p1[c] + (1 << (shift - 1))) >> shift;
-                    dst[c] = (ushort)(v < 0 ? 0 : v > maxSample ? maxSample : v);
-                }
+                    dst[c] = Clamp<T>((fwdW * p0[c] + bckW * p1[c] + (1 << (shift - 1))) >> shift, maxSample);
             }
         }
     }
