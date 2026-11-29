@@ -1,5 +1,7 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using Sdcb.SimdCodecs.Avif.Av1;
 
 namespace Sdcb.SimdCodecs.Avif;
 
@@ -216,22 +218,22 @@ internal static class AvifColor
     /// <c>(width + subX) &gt;&gt; subX</c> samples (ignored when <paramref name="monochrome"/>); <paramref name="dst"/>
     /// holds <c>width × 4</c> bytes.
     /// </summary>
-    internal static void RowToRgba8(ReadOnlySpan<ushort> y, ReadOnlySpan<ushort> cb, ReadOnlySpan<ushort> cr,
-        bool monochrome, int subX, in Coefficients k, Span<byte> dst)
+    internal static void RowToRgba8<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
+        bool monochrome, int subX, in Coefficients k, Span<byte> dst) where T : unmanaged
     {
         int done = Vector128.IsHardwareAccelerated ? RowToRgba8Vector(y, cb, cr, monochrome, subX, in k, dst) : 0;
         RowToRgba8Scalar(y, cb, cr, monochrome, subX, in k, dst, done);
     }
 
     /// <summary>The scalar twin of <see cref="RowToRgba8Vector"/>, from pixel <paramref name="start"/>.</summary>
-    internal static void RowToRgba8Scalar(ReadOnlySpan<ushort> y, ReadOnlySpan<ushort> cb, ReadOnlySpan<ushort> cr,
-        bool monochrome, int subX, in Coefficients k, Span<byte> dst, int start)
+    internal static void RowToRgba8Scalar<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
+        bool monochrome, int subX, in Coefficients k, Span<byte> dst, int start) where T : unmanaged
     {
         for (int x = start; x < y.Length; x++)
         {
-            ushort cbs = monochrome ? (ushort)0 : cb[x >> subX];
-            ushort crs = monochrome ? (ushort)0 : cr[x >> subX];
-            PixelToRgba(y[x], cbs, crs, monochrome, in k, 255, false,
+            ushort cbs = monochrome ? (ushort)0 : (ushort)Px.Get(cb[x >> subX]);
+            ushort crs = monochrome ? (ushort)0 : (ushort)Px.Get(cr[x >> subX]);
+            PixelToRgba((ushort)Px.Get(y[x]), cbs, crs, monochrome, in k, 255, false,
                 out dst[x * 4], out dst[x * 4 + 1], out dst[x * 4 + 2], out dst[x * 4 + 3]);
         }
     }
@@ -244,8 +246,8 @@ internal static class AvifColor
     /// chroma coefficients, which is the scalar monochrome branch.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static int RowToRgba8Vector(ReadOnlySpan<ushort> y, ReadOnlySpan<ushort> cb, ReadOnlySpan<ushort> cr,
-        bool monochrome, int subX, in Coefficients k, Span<byte> dst)
+    internal static int RowToRgba8Vector<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
+        bool monochrome, int subX, in Coefficients k, Span<byte> dst) where T : unmanaged
     {
         var yOff = Vector128.Create(k.YOffset);
         var cOff = Vector128.Create(k.COffset);
@@ -263,7 +265,7 @@ internal static class AvifColor
         int x = 0;
         for (; x + 8 <= width; x += 8)
         {
-            var yv = Vector128.Create(y.Slice(x, 8));
+            var yv = Load8(y, x);
             Vector128<ushort> cbv, crv;
             if (monochrome)
             {
@@ -271,16 +273,16 @@ internal static class AvifColor
             }
             else if (subX == 0)
             {
-                cbv = Vector128.Create(cb.Slice(x, 8));
-                crv = Vector128.Create(cr.Slice(x, 8));
+                cbv = Load8(cb, x);
+                crv = Load8(cr, x);
             }
             else
             {
                 int cx = x >> 1;
                 if (cx + 8 > cb.Length || cx + 8 > cr.Length)
                     break; // the scalar tail finishes the row
-                cbv = Vector128.Shuffle(Vector128.Create(cb.Slice(cx, 8)), dup);
-                crv = Vector128.Shuffle(Vector128.Create(cr.Slice(cx, 8)), dup);
+                cbv = Vector128.Shuffle(Load8(cb, cx), dup);
+                crv = Vector128.Shuffle(Load8(cr, cx), dup);
             }
             Pixels8(Vector128.WidenLower(yv), Vector128.WidenLower(cbv), Vector128.WidenLower(crv)).CopyTo(dst.Slice(x * 4, 16));
             Pixels8(Vector128.WidenUpper(yv), Vector128.WidenUpper(cbv), Vector128.WidenUpper(crv)).CopyTo(dst.Slice(x * 4 + 16, 16));
@@ -304,22 +306,22 @@ internal static class AvifColor
     /// One row of opaque RGBA16 (alpha 65535, straight): what <see cref="PixelToRgba16"/> gives pixel by pixel. The
     /// same contract as <see cref="RowToRgba8"/>, with <paramref name="dst"/> holding <c>width × 4</c> samples.
     /// </summary>
-    internal static void RowToRgba16(ReadOnlySpan<ushort> y, ReadOnlySpan<ushort> cb, ReadOnlySpan<ushort> cr,
-        bool monochrome, int subX, in Coefficients16 k, Span<ushort> dst)
+    internal static void RowToRgba16<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
+        bool monochrome, int subX, in Coefficients16 k, Span<ushort> dst) where T : unmanaged
     {
         int done = Vector128.IsHardwareAccelerated ? RowToRgba16Vector(y, cb, cr, monochrome, subX, in k, dst) : 0;
         RowToRgba16Scalar(y, cb, cr, monochrome, subX, in k, dst, done);
     }
 
     /// <summary>The scalar twin of <see cref="RowToRgba16Vector"/>, from pixel <paramref name="start"/>.</summary>
-    internal static void RowToRgba16Scalar(ReadOnlySpan<ushort> y, ReadOnlySpan<ushort> cb, ReadOnlySpan<ushort> cr,
-        bool monochrome, int subX, in Coefficients16 k, Span<ushort> dst, int start)
+    internal static void RowToRgba16Scalar<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
+        bool monochrome, int subX, in Coefficients16 k, Span<ushort> dst, int start) where T : unmanaged
     {
         for (int x = start; x < y.Length; x++)
         {
-            ushort cbs = monochrome ? (ushort)0 : cb[x >> subX];
-            ushort crs = monochrome ? (ushort)0 : cr[x >> subX];
-            PixelToRgba16(y[x], cbs, crs, monochrome, in k, 65535, false,
+            ushort cbs = monochrome ? (ushort)0 : (ushort)Px.Get(cb[x >> subX]);
+            ushort crs = monochrome ? (ushort)0 : (ushort)Px.Get(cr[x >> subX]);
+            PixelToRgba16((ushort)Px.Get(y[x]), cbs, crs, monochrome, in k, 65535, false,
                 out dst[x * 4], out dst[x * 4 + 1], out dst[x * 4 + 2], out dst[x * 4 + 3]);
         }
     }
@@ -333,8 +335,8 @@ internal static class AvifColor
     /// below 2^28; hi is below 2^9 (8-bit studio range has the largest, about 300), so hiSum stays below 2^22. Both fit int32.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static int RowToRgba16Vector(ReadOnlySpan<ushort> y, ReadOnlySpan<ushort> cb, ReadOnlySpan<ushort> cr,
-        bool monochrome, int subX, in Coefficients16 k, Span<ushort> dst)
+    internal static int RowToRgba16Vector<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
+        bool monochrome, int subX, in Coefficients16 k, Span<ushort> dst) where T : unmanaged
     {
         var yOff = Vector128.Create(k.YOffset);
         var cOff = Vector128.Create(k.COffset);
@@ -358,7 +360,7 @@ internal static class AvifColor
         int x = 0;
         for (; x + 8 <= width; x += 8)
         {
-            var yv = Vector128.Create(y.Slice(x, 8));
+            var yv = Load8(y, x);
             Vector128<ushort> cbv, crv;
             if (monochrome)
             {
@@ -366,16 +368,16 @@ internal static class AvifColor
             }
             else if (subX == 0)
             {
-                cbv = Vector128.Create(cb.Slice(x, 8));
-                crv = Vector128.Create(cr.Slice(x, 8));
+                cbv = Load8(cb, x);
+                crv = Load8(cr, x);
             }
             else
             {
                 int cx = x >> 1;
                 if (cx + 8 > cb.Length || cx + 8 > cr.Length)
                     break; // the scalar tail finishes the row
-                cbv = Vector128.Shuffle(Vector128.Create(cb.Slice(cx, 8)), dup);
-                crv = Vector128.Shuffle(Vector128.Create(cr.Slice(cx, 8)), dup);
+                cbv = Vector128.Shuffle(Load8(cb, cx), dup);
+                crv = Vector128.Shuffle(Load8(cr, cx), dup);
             }
             Pixels16(Vector128.WidenLower(yv), Vector128.WidenLower(cbv), Vector128.WidenLower(crv), dst.Slice(x * 4, 16));
             Pixels16(Vector128.WidenUpper(yv), Vector128.WidenUpper(cbv), Vector128.WidenUpper(crv), dst.Slice(x * 4 + 16, 16));
@@ -405,22 +407,22 @@ internal static class AvifColor
     /// <see cref="RowToRgba16"/> followed by keeping each sample's high byte (what converting RGBA16 to RGBA8 does),
     /// in one pass: <c>clamp(s, 0, 65535) &gt;&gt; 8</c> of the same sums, written as opaque RGBA8.
     /// </summary>
-    internal static void RowToRgba8Wide(ReadOnlySpan<ushort> y, ReadOnlySpan<ushort> cb, ReadOnlySpan<ushort> cr,
-        bool monochrome, int subX, in Coefficients16 k, Span<byte> dst)
+    internal static void RowToRgba8Wide<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
+        bool monochrome, int subX, in Coefficients16 k, Span<byte> dst) where T : unmanaged
     {
         int done = Vector128.IsHardwareAccelerated ? RowToRgba8WideVector(y, cb, cr, monochrome, subX, in k, dst) : 0;
         RowToRgba8WideScalar(y, cb, cr, monochrome, subX, in k, dst, done);
     }
 
     /// <summary>The scalar twin of <see cref="RowToRgba8WideVector"/>, from pixel <paramref name="start"/>.</summary>
-    internal static void RowToRgba8WideScalar(ReadOnlySpan<ushort> y, ReadOnlySpan<ushort> cb, ReadOnlySpan<ushort> cr,
-        bool monochrome, int subX, in Coefficients16 k, Span<byte> dst, int start)
+    internal static void RowToRgba8WideScalar<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
+        bool monochrome, int subX, in Coefficients16 k, Span<byte> dst, int start) where T : unmanaged
     {
         for (int x = start; x < y.Length; x++)
         {
-            ushort cbs = monochrome ? (ushort)0 : cb[x >> subX];
-            ushort crs = monochrome ? (ushort)0 : cr[x >> subX];
-            PixelToRgba16(y[x], cbs, crs, monochrome, in k, 65535, false, out ushort r, out ushort g, out ushort b, out _);
+            ushort cbs = monochrome ? (ushort)0 : (ushort)Px.Get(cb[x >> subX]);
+            ushort crs = monochrome ? (ushort)0 : (ushort)Px.Get(cr[x >> subX]);
+            PixelToRgba16((ushort)Px.Get(y[x]), cbs, crs, monochrome, in k, 65535, false, out ushort r, out ushort g, out ushort b, out _);
             dst[x * 4] = (byte)(r >> 8);
             dst[x * 4 + 1] = (byte)(g >> 8);
             dst[x * 4 + 2] = (byte)(b >> 8);
@@ -430,8 +432,8 @@ internal static class AvifColor
 
     /// <summary><see cref="RowToRgba8Wide"/> eight pixels at a time, with the sums of <see cref="RowToRgba16Vector"/>.</summary>
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static int RowToRgba8WideVector(ReadOnlySpan<ushort> y, ReadOnlySpan<ushort> cb, ReadOnlySpan<ushort> cr,
-        bool monochrome, int subX, in Coefficients16 k, Span<byte> dst)
+    internal static int RowToRgba8WideVector<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
+        bool monochrome, int subX, in Coefficients16 k, Span<byte> dst) where T : unmanaged
     {
         var yOff = Vector128.Create(k.YOffset);
         var cOff = Vector128.Create(k.COffset);
@@ -455,7 +457,7 @@ internal static class AvifColor
         int x = 0;
         for (; x + 8 <= width; x += 8)
         {
-            var yv = Vector128.Create(y.Slice(x, 8));
+            var yv = Load8(y, x);
             Vector128<ushort> cbv, crv;
             if (monochrome)
             {
@@ -463,16 +465,16 @@ internal static class AvifColor
             }
             else if (subX == 0)
             {
-                cbv = Vector128.Create(cb.Slice(x, 8));
-                crv = Vector128.Create(cr.Slice(x, 8));
+                cbv = Load8(cb, x);
+                crv = Load8(cr, x);
             }
             else
             {
                 int cx = x >> 1;
                 if (cx + 8 > cb.Length || cx + 8 > cr.Length)
                     break; // the scalar tail finishes the row
-                cbv = Vector128.Shuffle(Vector128.Create(cb.Slice(cx, 8)), dup);
-                crv = Vector128.Shuffle(Vector128.Create(cr.Slice(cx, 8)), dup);
+                cbv = Vector128.Shuffle(Load8(cb, cx), dup);
+                crv = Vector128.Shuffle(Load8(cr, cx), dup);
             }
             Pixels8(Vector128.WidenLower(yv), Vector128.WidenLower(cbv), Vector128.WidenLower(crv), dst.Slice(x * 4, 16));
             Pixels8(Vector128.WidenUpper(yv), Vector128.WidenUpper(cbv), Vector128.WidenUpper(crv), dst.Slice(x * 4 + 16, 16));
@@ -493,6 +495,54 @@ internal static class AvifColor
             var px = Vector128.ShiftRightLogical(r, 8) | (g & Vector128.Create(0xFF00)) | Vector128.ShiftLeft(Vector128.ShiftRightLogical(b, 8), 16) | opaque;
             px.AsByte().CopyTo(d);
         }
+    }
+
+    /// <summary>
+    /// Eight samples of <paramref name="s"/> from <paramref name="at"/> in 16-bit lanes (a byte row is widened). The
+    /// slice checks that all eight are in the row before the unchecked load reads them.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ushort> Load8<T>(ReadOnlySpan<T> s, int at) where T : unmanaged =>
+        Px.Load8U16(ref MemoryMarshal.GetReference(s.Slice(at, 8)));
+
+    /// <summary>
+    /// Copies a row of samples into 16-bit samples: a ushort row as it is, a byte row widened (the public plane
+    /// outputs are ushort whatever the decoded storage). <paramref name="dst"/> holds at least
+    /// <c><paramref name="src"/>.Length</c> samples.
+    /// </summary>
+    internal static void WidenRow<T>(ReadOnlySpan<T> src, Span<ushort> dst) where T : unmanaged
+    {
+        if (!Px.Is8<T>())
+        {
+            MemoryMarshal.Cast<T, ushort>(src).CopyTo(dst);
+            return;
+        }
+        ReadOnlySpan<byte> b = MemoryMarshal.Cast<T, byte>(src);
+        int done = Vector128.IsHardwareAccelerated ? WidenBytesVector(b, dst) : 0;
+        WidenBytesScalar(b, dst, done);
+    }
+
+    /// <summary>The scalar twin of <see cref="WidenBytesVector"/>, from sample <paramref name="start"/>.</summary>
+    internal static void WidenBytesScalar(ReadOnlySpan<byte> src, Span<ushort> dst, int start)
+    {
+        dst = dst[..src.Length];
+        for (int x = start; x < src.Length; x++)
+            dst[x] = src[x];
+    }
+
+    /// <summary><see cref="WidenRow{T}"/> of a byte row sixteen samples at a time; returns how many it wrote.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    internal static int WidenBytesVector(ReadOnlySpan<byte> src, Span<ushort> dst)
+    {
+        dst = dst[..src.Length];
+        int x = 0;
+        for (; x + 16 <= src.Length; x += 16)
+        {
+            var (lo, hi) = Vector128.Widen(Vector128.Create(src.Slice(x, 16)));
+            lo.CopyTo(dst.Slice(x, 8));
+            hi.CopyTo(dst.Slice(x + 8, 8));
+        }
+        return x;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

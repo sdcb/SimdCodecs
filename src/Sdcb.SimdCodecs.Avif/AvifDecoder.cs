@@ -314,20 +314,47 @@ public static class AvifDecoder
         }
     }
 
-    private static unsafe void RenderPictureRectToRgba8(
+    /// <summary>
+    /// Renders a rectangle of <paramref name="pic"/> (and <paramref name="alphaPic"/>) as RGBA8, dispatching once on
+    /// the sample storage of each: the colour and alpha pictures may differ in bit depth, so in sample type.
+    /// </summary>
+    private static void RenderPictureRectToRgba8(
         Av1Picture pic, Av1Picture? alphaPic, bool premultiplied, int matrixCoefficients, bool fullRange,
         Span<byte> destination, int dstStridePx, int dstX0, int dstY0, int width, int height, bool parallelRows)
+    {
+        bool alphaBytes = alphaPic?.BytePlanes ?? pic.BytePlanes;
+        if (pic.BytePlanes)
+        {
+            if (alphaBytes)
+                RenderPictureRectToRgba8Core<byte, byte>(pic, alphaPic, premultiplied, matrixCoefficients, fullRange, destination, dstStridePx, dstX0, dstY0, width, height, parallelRows);
+            else
+                RenderPictureRectToRgba8Core<byte, ushort>(pic, alphaPic, premultiplied, matrixCoefficients, fullRange, destination, dstStridePx, dstX0, dstY0, width, height, parallelRows);
+        }
+        else
+        {
+            if (alphaBytes)
+                RenderPictureRectToRgba8Core<ushort, byte>(pic, alphaPic, premultiplied, matrixCoefficients, fullRange, destination, dstStridePx, dstX0, dstY0, width, height, parallelRows);
+            else
+                RenderPictureRectToRgba8Core<ushort, ushort>(pic, alphaPic, premultiplied, matrixCoefficients, fullRange, destination, dstStridePx, dstX0, dstY0, width, height, parallelRows);
+        }
+    }
+
+    private static unsafe void RenderPictureRectToRgba8Core<TC, TA>(
+        Av1Picture pic, Av1Picture? alphaPic, bool premultiplied, int matrixCoefficients, bool fullRange,
+        Span<byte> destination, int dstStridePx, int dstX0, int dstY0, int width, int height, bool parallelRows)
+        where TC : unmanaged where TA : unmanaged
     {
         var coeff = AvifColor.For(matrixCoefficients, fullRange, pic.BitDepth);
         int subX = pic.SubsamplingX;
         int subY = pic.SubsamplingY;
         bool mono = pic.Monochrome;
-        ushort[] yBuf = pic.Planes[0];
+        TC[][] planes = pic.PlanesOf<TC>();
+        TC[] yBuf = planes[0];
         int yStride = pic.PlaneStrides[0];
-        ushort[]? cbBuf = mono ? null : pic.Planes[1];
-        ushort[]? crBuf = mono ? null : pic.Planes[2];
+        TC[]? cbBuf = mono ? null : planes[1];
+        TC[]? crBuf = mono ? null : planes[2];
         int cStride = mono ? 0 : pic.PlaneStrides[1];
-        ushort[]? aBuf = alphaPic?.Planes[0];
+        TA[]? aBuf = alphaPic?.PlanesOf<TA>()[0];
         int aStride = alphaPic?.PlaneStrides[0] ?? 0;
         int aBd = alphaPic?.BitDepth ?? 8;
         bool aFull = alphaPic?.FullRange ?? true;
@@ -360,11 +387,16 @@ public static class AvifDecoder
         }
     }
 
-    private static void RenderRowRgba8(
-        ushort[] yBuf, int yStride, ushort[]? cbBuf, ushort[]? crBuf, int cStride,
-        ushort[]? aBuf, int aStride, int aBd, bool aFull,
+    /// <summary>
+    /// Row <paramref name="y"/> of colour planes of sample type <typeparamref name="TC"/> and an alpha plane of
+    /// sample type <typeparamref name="TA"/> (byte or ushort, see <see cref="Px"/>) as RGBA8.
+    /// </summary>
+    internal static void RenderRowRgba8<TC, TA>(
+        TC[] yBuf, int yStride, TC[]? cbBuf, TC[]? crBuf, int cStride,
+        TA[]? aBuf, int aStride, int aBd, bool aFull,
         bool mono, int subX, int subY, in AvifColor.Coefficients coeff, bool prem,
         Span<byte> destination, int dstStridePx, int dstX0, int dstY0, int width, int y)
+        where TC : unmanaged where TA : unmanaged
     {
         int yRow = y * yStride;
         int cRow = (y >> subY) * cStride;
@@ -374,21 +406,21 @@ public static class AvifDecoder
         {
             // The row kernel writes opaque pixels; straight alpha then only replaces the alpha bytes.
             var dst = destination.Slice(dstRow, width * 4);
-            AvifColor.RowToRgba8(yBuf.AsSpan(yRow, width), mono ? default : cbBuf.AsSpan(cRow), mono ? default : crBuf.AsSpan(cRow),
+            AvifColor.RowToRgba8<TC>(yBuf.AsSpan(yRow, width), mono ? default : cbBuf.AsSpan(cRow), mono ? default : crBuf.AsSpan(cRow),
                 mono, subX, in coeff, dst);
             if (aBuf is not null)
             {
                 for (int x = 0; x < width; x++)
-                    dst[x * 4 + 3] = AvifColor.SampleAlphaTo8(aBuf[aRow + x], aBd, aFull);
+                    dst[x * 4 + 3] = AvifColor.SampleAlphaTo8((ushort)Px.Get(aBuf[aRow + x]), aBd, aFull);
             }
             return;
         }
         for (int x = 0; x < width; x++)
         {
-            ushort ys = yBuf[yRow + x];
-            ushort cbs = mono ? (ushort)0 : cbBuf![cRow + (x >> subX)];
-            ushort crs = mono ? (ushort)0 : crBuf![cRow + (x >> subX)];
-            byte alpha = aBuf is not null ? AvifColor.SampleAlphaTo8(aBuf[aRow + x], aBd, aFull) : (byte)255;
+            ushort ys = (ushort)Px.Get(yBuf[yRow + x]);
+            ushort cbs = mono ? (ushort)0 : (ushort)Px.Get(cbBuf![cRow + (x >> subX)]);
+            ushort crs = mono ? (ushort)0 : (ushort)Px.Get(crBuf![cRow + (x >> subX)]);
+            byte alpha = aBuf is not null ? AvifColor.SampleAlphaTo8((ushort)Px.Get(aBuf[aRow + x]), aBd, aFull) : (byte)255;
             AvifColor.PixelToRgba(ys, cbs, crs, mono, in coeff, alpha, prem,
                 out destination[dstRow + x * 4],
                 out destination[dstRow + x * 4 + 1],
@@ -637,14 +669,30 @@ public static class AvifDecoder
             int copyW = Math.Min(tilePlaneW, outW - dstX0);
             int copyH = Math.Min(tilePlaneH, outH - dstY0);
 
-            ushort[] src = pics[i].Planes[planeIdx];
-            int srcStride = pics[i].PlaneStrides[planeIdx];
-            for (int y = 0; y < copyH; y++)
-            {
-                src.AsSpan(y * srcStride, copyW).CopyTo(dst.AsSpan((dstY0 + y) * outW + dstX0));
-            }
+            CopyPlaneRows(pics[i], planeIdx, copyW, copyH, dst, dstY0 * outW + dstX0, outW);
         }
         return dst;
+    }
+
+    /// <summary>
+    /// Copies the top-left <paramref name="width"/> × <paramref name="height"/> samples of a picture's plane into a
+    /// 16-bit plane at <paramref name="dstOffset"/> (rows <paramref name="dstStride"/> apart), widening byte samples.
+    /// </summary>
+    internal static void CopyPlaneRows(Av1Picture pic, int planeIdx, int width, int height, ushort[] dst, int dstOffset, int dstStride)
+    {
+        int srcStride = pic.PlaneStrides[planeIdx];
+        if (pic.BytePlanes)
+            CopyPlaneRows(pic.PlanesOf<byte>()[planeIdx], srcStride, width, height, dst, dstOffset, dstStride);
+        else
+            CopyPlaneRows(pic.PlanesOf<ushort>()[planeIdx], srcStride, width, height, dst, dstOffset, dstStride);
+    }
+
+    /// <summary>Copies a plane of sample type <typeparamref name="T"/> into a 16-bit plane, as the picture overload does.</summary>
+    internal static void CopyPlaneRows<T>(T[] src, int srcStride, int width, int height, ushort[] dst, int dstOffset, int dstStride)
+        where T : unmanaged
+    {
+        for (int y = 0; y < height; y++)
+            AvifColor.WidenRow<T>(src.AsSpan(y * srcStride, width), dst.AsSpan(dstOffset + y * dstStride, width));
     }
 
     private static (int A, int B, int C, int D, int E, int F) ComposeAffine(List<AvifContainer.Transform> transforms, int width, int height)
@@ -839,10 +887,11 @@ public static class AvifDecoder
     }
 
     /// <summary>Row <paramref name="y"/> of a picture as RGBA16 into <paramref name="dst"/> (its width × 4 samples).</summary>
-    private static void RenderRowRgba16(
-        ushort[] yBuf, int yStride, ushort[]? cbBuf, ushort[]? crBuf, int cStride,
-        ushort[]? aBuf, int aStride, int aBd, bool aFull,
+    internal static void RenderRowRgba16<TC, TA>(
+        TC[] yBuf, int yStride, TC[]? cbBuf, TC[]? crBuf, int cStride,
+        TA[]? aBuf, int aStride, int aBd, bool aFull,
         bool mono, int subX, int subY, in AvifColor.Coefficients16 coeff, bool prem, int y, Span<ushort> dst)
+        where TC : unmanaged where TA : unmanaged
     {
         int width = dst.Length / 4;
         int yRow = y * yStride;
@@ -851,21 +900,21 @@ public static class AvifDecoder
         if (!prem && !coeff.Identity)
         {
             // The row kernel writes opaque pixels; straight alpha then only replaces the alpha samples.
-            AvifColor.RowToRgba16(yBuf.AsSpan(yRow, width), mono ? default : cbBuf.AsSpan(cRow), mono ? default : crBuf.AsSpan(cRow),
+            AvifColor.RowToRgba16<TC>(yBuf.AsSpan(yRow, width), mono ? default : cbBuf.AsSpan(cRow), mono ? default : crBuf.AsSpan(cRow),
                 mono, subX, in coeff, dst);
             if (aBuf is not null)
             {
                 for (int x = 0; x < width; x++)
-                    dst[x * 4 + 3] = AvifColor.SampleAlphaTo16(aBuf[aRow + x], aBd, aFull);
+                    dst[x * 4 + 3] = AvifColor.SampleAlphaTo16((ushort)Px.Get(aBuf[aRow + x]), aBd, aFull);
             }
             return;
         }
         for (int x = 0; x < width; x++)
         {
-            ushort ys = yBuf[yRow + x];
-            ushort cbs = mono ? (ushort)0 : cbBuf![cRow + (x >> subX)];
-            ushort crs = mono ? (ushort)0 : crBuf![cRow + (x >> subX)];
-            ushort alpha = aBuf is not null ? AvifColor.SampleAlphaTo16(aBuf[aRow + x], aBd, aFull) : (ushort)65535;
+            ushort ys = (ushort)Px.Get(yBuf[yRow + x]);
+            ushort cbs = mono ? (ushort)0 : (ushort)Px.Get(cbBuf![cRow + (x >> subX)]);
+            ushort crs = mono ? (ushort)0 : (ushort)Px.Get(crBuf![cRow + (x >> subX)]);
+            ushort alpha = aBuf is not null ? AvifColor.SampleAlphaTo16((ushort)Px.Get(aBuf[aRow + x]), aBd, aFull) : (ushort)65535;
             AvifColor.PixelToRgba16(ys, cbs, crs, mono, in coeff, alpha, prem,
                 out dst[x * 4], out dst[x * 4 + 1], out dst[x * 4 + 2], out dst[x * 4 + 3]);
         }
@@ -877,23 +926,46 @@ public static class AvifDecoder
     /// RGBA16 (deeper), then to <paramref name="format"/>, which is what rendering the whole image to RGBA and
     /// converting it gives. 8-bit into <see cref="PixelFormat.Rgba32"/> renders straight into the destination.
     /// </summary>
-    internal static unsafe void RenderPictureInto(Av1Picture pic, Av1Picture? alphaPic, int matrixCoefficients, bool fullRange,
+    internal static void RenderPictureInto(Av1Picture pic, Av1Picture? alphaPic, int matrixCoefficients, bool fullRange,
         Span<byte> destination, int rowStride, PixelFormat format)
     {
         if ((AvifDiagnostics.Ablation & AvifAblation.SkipColor) != 0)
             return;
+        // One dispatch on each picture's sample storage (the alpha picture may differ in bit depth).
+        bool alphaBytes = alphaPic?.BytePlanes ?? pic.BytePlanes;
+        if (pic.BytePlanes)
+        {
+            if (alphaBytes)
+                RenderPictureIntoCore<byte, byte>(pic, alphaPic, matrixCoefficients, fullRange, destination, rowStride, format);
+            else
+                RenderPictureIntoCore<byte, ushort>(pic, alphaPic, matrixCoefficients, fullRange, destination, rowStride, format);
+        }
+        else
+        {
+            if (alphaBytes)
+                RenderPictureIntoCore<ushort, byte>(pic, alphaPic, matrixCoefficients, fullRange, destination, rowStride, format);
+            else
+                RenderPictureIntoCore<ushort, ushort>(pic, alphaPic, matrixCoefficients, fullRange, destination, rowStride, format);
+        }
+    }
+
+    private static unsafe void RenderPictureIntoCore<TC, TA>(Av1Picture pic, Av1Picture? alphaPic, int matrixCoefficients, bool fullRange,
+        Span<byte> destination, int rowStride, PixelFormat format)
+        where TC : unmanaged where TA : unmanaged
+    {
         int w = pic.Width, h = pic.Height;
         bool wide = pic.BitDepth > 8;
         var coeff8 = wide ? default : AvifColor.For(matrixCoefficients, fullRange, pic.BitDepth);
         var coeff16 = wide ? AvifColor.For16(matrixCoefficients, fullRange, pic.BitDepth) : default;
         int subX = pic.SubsamplingX, subY = pic.SubsamplingY;
         bool mono = pic.Monochrome;
-        ushort[] yBuf = pic.Planes[0];
+        TC[][] planes = pic.PlanesOf<TC>();
+        TC[] yBuf = planes[0];
         int yStride = pic.PlaneStrides[0];
-        ushort[]? cbBuf = mono ? null : pic.Planes[1];
-        ushort[]? crBuf = mono ? null : pic.Planes[2];
+        TC[]? cbBuf = mono ? null : planes[1];
+        TC[]? crBuf = mono ? null : planes[2];
         int cStride = mono ? 0 : pic.PlaneStrides[1];
-        ushort[]? aBuf = alphaPic?.Planes[0];
+        TA[]? aBuf = alphaPic?.PlanesOf<TA>()[0];
         int aStride = alphaPic?.PlaneStrides[0] ?? 0;
         int aBd = alphaPic?.BitDepth ?? 8;
         bool aFull = alphaPic?.FullRange ?? true;
@@ -918,13 +990,13 @@ public static class AvifDecoder
                     if (wideTo8)
                     {
                         int yRow = y * yStride, cRow = (y >> subY) * cStride;
-                        AvifColor.RowToRgba8Wide(yBuf.AsSpan(yRow, w), mono ? default : cbBuf.AsSpan(cRow), mono ? default : crBuf.AsSpan(cRow),
+                        AvifColor.RowToRgba8Wide<TC>(yBuf.AsSpan(yRow, w), mono ? default : cbBuf.AsSpan(cRow), mono ? default : crBuf.AsSpan(cRow),
                             mono, subX, in coeff16, rgba);
                         if (aBuf is not null)
                         {
                             int aRow = y * aStride;
                             for (int x = 0; x < w; x++)
-                                rgba[x * 4 + 3] = (byte)(AvifColor.SampleAlphaTo16(aBuf[aRow + x], aBd, aFull) >> 8);
+                                rgba[x * 4 + 3] = (byte)(AvifColor.SampleAlphaTo16((ushort)Px.Get(aBuf[aRow + x]), aBd, aFull) >> 8);
                         }
                     }
                     else if (wide)

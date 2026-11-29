@@ -778,10 +778,7 @@ internal sealed class AvifSequenceDecoder
     private static ushort[] ExtractTightPlane(Av1Picture pic, int planeIdx, int outW, int outH)
     {
         var dst = new ushort[outW * outH];
-        ushort[] src = pic.Planes[planeIdx];
-        int stride = pic.PlaneStrides[planeIdx];
-        for (int y = 0; y < outH; y++)
-            src.AsSpan(y * stride, outW).CopyTo(dst.AsSpan(y * outW));
+        AvifDecoder.CopyPlaneRows(pic, planeIdx, outW, outH, dst, 0, outW);
         return dst;
     }
 }
