@@ -7,329 +7,529 @@ using System.Runtime.Intrinsics.X86;
 namespace Sdcb.SimdCodecs.Avif.Av1;
 
 /// <summary>
-/// Vector128 twin of <see cref="Av1LoopFilter.FilterEdgeScalar"/>: the four samples of an edge segment are the four
-/// int32 lanes. Every decision of §7.14.6 (filter mask, hev, flat, flat2) becomes a lane mask, each candidate filter
-/// is computed for all lanes with the scalar code's integer operations, and the masks pick per lane what the scalar
-/// code would have written. Lanes the mask rejects keep their samples.
+/// Vector128 twin of <see cref="Av1LoopFilter.FilterEdgeScalar"/> over two edge segments of the same filter length at
+/// once: the four samples of segment A are 16-bit lanes 0-3, those of segment B lanes 4-7, each with its own limits.
+/// Every decision of §7.14.6 (filter mask, hev, flat, flat2) becomes a lane mask, each candidate filter is computed
+/// for all lanes with the scalar code's integer operations, and the masks pick per lane what the scalar code would
+/// have written. Lanes the mask rejects keep their samples.
 /// </summary>
+/// <remarks>
+/// <para>Sixteen bits hold every intermediate at all bit depths: samples are below 2^12, the mask terms below
+/// 2 * 4095 + 2047, the narrow filter's below 3 * 4095 + 2048 in magnitude, and the wide filters' sums, at most
+/// 16 * 4095 + 8, are taken modulo 2^16 in unsigned lanes and shifted logically (the true sum is in [0, 65535], so the
+/// wrapped one equals it).</para>
+/// <para>One instantiation per filter length and direction (type arguments <see cref="Len4"/> .. <see cref="Len16"/>,
+/// <see cref="Vertical"/> / <see cref="Horizontal"/>), so the taps are locals and the length tests constants.</para>
+/// <para>The two segments must not depend on each other: the caller pairs segments of different rows (vertical edges)
+/// or different columns (horizontal edges), which the filter never couples. A vertical edge's segment is read and
+/// written as whole rows of its window: 2 columns either side for 4 taps, 4 for 6 and 8 taps, 8 for 16 taps. A 6- or
+/// 8-tap edge has transform blocks of at least 8 columns on both sides and a 16-tap one of 16, so no window reaches
+/// into the next edge's window either way, and the edges of one row may be taken in any order.</para>
+/// </remarks>
 internal static partial class Av1LoopFilter
 {
-    /// <summary>Tap k (p0 is k = -1, q0 is k = 0) of the four lanes at index k + 8.</summary>
-    [InlineArray(16)]
-    private struct Taps
+    internal interface IFilterLength
     {
-        private Vector128<int> _e0;
+        static abstract int Length { get; }
     }
 
-    /// <summary>Whether a vertical edge's four rows can be loaded as rows and transposed (else gathered per sample).</summary>
+    internal struct Len4 : IFilterLength { public static int Length => 4; }
+    internal struct Len6 : IFilterLength { public static int Length => 6; }
+    internal struct Len8 : IFilterLength { public static int Length => 8; }
+    internal struct Len16 : IFilterLength { public static int Length => 16; }
+
+    internal interface IEdgeDirection
+    {
+        static abstract bool IsVertical { get; }
+    }
+
+    internal struct Vertical : IEdgeDirection { public static bool IsVertical => true; }
+    internal struct Horizontal : IEdgeDirection { public static bool IsVertical => false; }
+
+    /// <summary>Whether a vertical edge's rows can be loaded as rows and transposed (else gathered per sample).</summary>
     private static bool CanTranspose => Sse2.IsSupported || AdvSimd.Arm64.IsSupported;
 
-    [SkipLocalsInit] // every tap read is loaded first: the decisions and filters read only taps inside the reach
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int FilterLength(int filterSize, int plane) => filterSize == 4 ? 4 : plane != 0 ? 6 : filterSize == 8 ? 8 : 16;
+
+    /// <summary>Taps k in [-reach, reach) across the edge, as many as the scalar code may read for that length.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Reach(int filterLen) => filterLen == 4 ? 2 : filterLen == 6 ? 3 : filterLen == 8 ? 4 : 7;
+
+    /// <summary>Columns either side of a vertical edge the transpose path reads and writes.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Window(int filterLen) => filterLen == 4 ? 2 : filterLen == 16 ? 8 : 4;
+
+    /// <summary>One edge segment through the pair kernel (paired with itself).</summary>
     internal static void FilterEdgeVector<T>(
         T[] buf, int stride, int bitDepth, int plane,
         int x, int y, int limit, int blimit, int thresh, int dx, int dy, int filterSize)
         where T : unmanaged
     {
-        int filterLen = filterSize == 4 ? 4 : plane != 0 ? 6 : filterSize == 8 ? 8 : 16;
-        // Taps k in [-reach, reach) across the edge, as many as the scalar code may read.
-        int reach = filterLen == 4 ? 2 : filterLen == 6 ? 3 : filterLen == 8 ? 4 : 7;
         int pos = y * stride + x;
-        bool vertical = dx != 0;
-        bool transpose = vertical && CanTranspose;
-        // A vertical edge on the transpose path reads and writes whole rows [x - w, x + w) of rows y .. y + 3; otherwise
-        // the extremes are the first lane's tap -reach and the last lane's tap reach - 1. One check covers every index
-        // below; out of range only for malformed geometry, which takes the bounds-checked scalar path.
-        int w = filterLen == 16 ? 8 : 4;
-        int across = vertical ? 1 : stride;
-        int along = vertical ? stride : 1;
-        long lo = transpose ? pos - w : pos - (long)reach * across;
-        long hi = transpose ? pos + 3L * stride + w - 1 : pos + 3L * along + (long)(reach - 1) * across;
-        if (lo < 0 || hi >= buf.Length)
+        int lim = limit | blimit << 8 | thresh << 16;
+        FilterPairVector(buf, stride, bitDepth, plane, dx != 0, pos, lim, filterSize, pos, lim, filterSize);
+    }
+
+    /// <summary>
+    /// Filters segment A (at sample index <paramref name="posA"/>, limits <paramref name="limA"/> = limit | blimit
+    /// &lt;&lt; 8 | thresh &lt;&lt; 16) and segment B the same way; B may be A itself (same index and parameters).
+    /// Segments of different filter lengths go one at a time.
+    /// </summary>
+    internal static void FilterPairVector<T>(
+        T[] buf, int stride, int bitDepth, int plane, bool vertical,
+        int posA, int limA, int fsA, int posB, int limB, int fsB)
+        where T : unmanaged
+    {
+        int len = FilterLength(fsA, plane);
+        if (FilterLength(fsB, plane) != len)
         {
-            FilterEdgeScalar(buf, stride, bitDepth, plane, x, y, limit, blimit, thresh, dx, dy, filterSize);
+            FilterPairVector(buf, stride, bitDepth, plane, vertical, posA, limA, fsA, posA, limA, fsA);
+            FilterPairVector(buf, stride, bitDepth, plane, vertical, posB, limB, fsB, posB, limB, fsB);
+            return;
+        }
+
+        // One check per segment covers every index the kernel touches: on the transpose path rows
+        // [pos - w, pos + w) of rows 0..3, otherwise the extremes are the first lane's tap -reach and the last lane's
+        // tap reach - 1. Out of range only for malformed geometry or edges at the plane's ends, which take the
+        // bounds-checked scalar path.
+        long loOff, hiOff;
+        if (vertical && CanTranspose)
+        {
+            int w = Window(len);
+            loOff = -w;
+            hiOff = 3L * stride + w - 1;
+        }
+        else
+        {
+            int reach = Reach(len);
+            int across = vertical ? 1 : stride;
+            int along = vertical ? stride : 1;
+            loOff = -(long)reach * across;
+            hiOff = 3L * along + (long)(reach - 1) * across;
+        }
+        if (posA + loOff < 0 || posA + hiOff >= buf.Length || posB + loOff < 0 || posB + hiOff >= buf.Length)
+        {
+            ScalarAt(buf, stride, bitDepth, plane, vertical, posA, limA, fsA);
+            if (posB != posA)
+                ScalarAt(buf, stride, bitDepth, plane, vertical, posB, limB, fsB);
             return;
         }
 
         ref T b = ref MemoryMarshal.GetArrayDataReference(buf);
-        Unsafe.SkipInit(out Taps t);
-        if (transpose)
+        if (vertical)
         {
-            if (w == 8)
+            switch (len)
             {
-                LoadTransposed(ref b, pos - 8, stride, ref t[0]);
-                LoadTransposed(ref b, pos, stride, ref t[8]);
-            }
-            else
-            {
-                LoadTransposed(ref b, pos - 4, stride, ref t[4]);
+                case 4: Pair<T, Len4, Vertical>(ref b, stride, bitDepth, posA, limA, posB, limB); break;
+                case 6: Pair<T, Len6, Vertical>(ref b, stride, bitDepth, posA, limA, posB, limB); break;
+                case 8: Pair<T, Len8, Vertical>(ref b, stride, bitDepth, posA, limA, posB, limB); break;
+                default: Pair<T, Len16, Vertical>(ref b, stride, bitDepth, posA, limA, posB, limB); break;
             }
         }
         else
         {
-            for (int k = -reach; k < reach; k++)
-                t[k + 8] = vertical ? Gather(ref b, pos + k, stride) : Load4(ref b, pos + k * stride);
+            switch (len)
+            {
+                case 4: Pair<T, Len4, Horizontal>(ref b, stride, bitDepth, posA, limA, posB, limB); break;
+                case 6: Pair<T, Len6, Horizontal>(ref b, stride, bitDepth, posA, limA, posB, limB); break;
+                case 8: Pair<T, Len8, Horizontal>(ref b, stride, bitDepth, posA, limA, posB, limB); break;
+                default: Pair<T, Len16, Horizontal>(ref b, stride, bitDepth, posA, limA, posB, limB); break;
+            }
+        }
+    }
+
+    /// <summary>The scalar filter of one segment given by its sample index.</summary>
+    private static void ScalarAt<T>(T[] buf, int stride, int bitDepth, int plane, bool vertical, int pos, int lim, int filterSize)
+        where T : unmanaged =>
+        FilterEdgeScalar(buf, stride, bitDepth, plane, pos % stride, pos / stride,
+            lim & 0xFF, (lim >> 8) & 0xFF, lim >> 16, vertical ? 1 : 0, vertical ? 0 : 1, filterSize);
+
+    /// <summary>
+    /// The pair kernel for one filter length and direction; every index it touches was checked by
+    /// <see cref="FilterPairVector"/>.
+    /// </summary>
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void Pair<T, TLen, TDir>(ref T b, int stride, int bitDepth, int posA, int limA, int posB, int limB)
+        where T : unmanaged
+        where TLen : struct, IFilterLength
+        where TDir : struct, IEdgeDirection
+    {
+        // The length and direction tests below are written as type comparisons, which the JIT folds as it imports
+        // the method: the other lengths' code is never compiled (and does not use up the inlining budget).
+        Vector128<short> p6 = default, p5 = default, p4 = default, p3 = default, p2 = default, p1, p0;
+        Vector128<short> q0, q1, q2 = default, q3 = default, q4 = default, q5 = default, q6 = default;
+        Vector128<short> p7 = default, q7 = default; // the 16-tap window's outer columns (read and written back unchanged)
+
+        if (typeof(TDir) == typeof(Vertical) && (Sse2.IsSupported || AdvSimd.Arm64.IsSupported))
+        {
+            if (typeof(TLen) == typeof(Len4))
+            {
+                LoadTransposed4(ref b, posA - 2, posB - 2, stride, out p1, out p0, out q0, out q1);
+            }
+            else if (typeof(TLen) == typeof(Len16))
+            {
+                LoadTransposed8(ref b, posA - 8, posB - 8, stride, out p7, out p6, out p5, out p4, out p3, out p2, out p1, out p0);
+                LoadTransposed8(ref b, posA, posB, stride, out q0, out q1, out q2, out q3, out q4, out q5, out q6, out q7);
+            }
+            else
+            {
+                LoadTransposed8(ref b, posA - 4, posB - 4, stride, out p3, out p2, out p1, out p0, out q0, out q1, out q2, out q3);
+            }
+        }
+        else
+        {
+            p1 = Tap<T, TDir>(ref b, posA, posB, stride, -2);
+            p0 = Tap<T, TDir>(ref b, posA, posB, stride, -1);
+            q0 = Tap<T, TDir>(ref b, posA, posB, stride, 0);
+            q1 = Tap<T, TDir>(ref b, posA, posB, stride, 1);
+            if (typeof(TLen) != typeof(Len4))
+            {
+                p2 = Tap<T, TDir>(ref b, posA, posB, stride, -3);
+                q2 = Tap<T, TDir>(ref b, posA, posB, stride, 2);
+            }
+            if ((typeof(TLen) == typeof(Len8) || typeof(TLen) == typeof(Len16)))
+            {
+                p3 = Tap<T, TDir>(ref b, posA, posB, stride, -4);
+                q3 = Tap<T, TDir>(ref b, posA, posB, stride, 3);
+            }
+            if (typeof(TLen) == typeof(Len16))
+            {
+                p6 = Tap<T, TDir>(ref b, posA, posB, stride, -7);
+                p5 = Tap<T, TDir>(ref b, posA, posB, stride, -6);
+                p4 = Tap<T, TDir>(ref b, posA, posB, stride, -5);
+                q4 = Tap<T, TDir>(ref b, posA, posB, stride, 4);
+                q5 = Tap<T, TDir>(ref b, posA, posB, stride, 5);
+                q6 = Tap<T, TDir>(ref b, posA, posB, stride, 6);
+            }
         }
 
         int bdShift = bitDepth - 8;
-        var limitBd = Vector128.Create(limit << bdShift);
-        var flatThresh = Vector128.Create(1 << bdShift);
-
-        Vector128<int> p1 = t[6], p0 = t[7], q0 = t[8], q1 = t[9];
-        var ap1p0 = Vector128.Abs(p1 - p0);
-        var aq1q0 = Vector128.Abs(q1 - q0);
-        var mask = Vector128.LessThanOrEqual(Vector128.Max(ap1p0, aq1q0), limitBd)
-                 & Vector128.LessThanOrEqual(Vector128.Abs(p0 - q0) * 2 + Vector128.ShiftRightArithmetic(Vector128.Abs(p1 - q1), 1), Vector128.Create(blimit << bdShift));
-
-        Vector128<int> p2 = default, q2 = default, p3 = default, q3 = default;
-        if (filterLen >= 6)
-        {
-            p2 = t[5];
-            q2 = t[10];
+        var limitBd = Lanes(limA & 0xFF, limB & 0xFF) << bdShift;
+        var m10 = Vector128.Max(Vector128.Abs(p1 - p0), Vector128.Abs(q1 - q0));
+        var mask = Vector128.LessThanOrEqual(m10, limitBd)
+                 & Vector128.LessThanOrEqual(
+                     Vector128.Abs(p0 - q0) * 2 + Vector128.ShiftRightArithmetic(Vector128.Abs(p1 - q1), 1),
+                     Lanes((limA >> 8) & 0xFF, (limB >> 8) & 0xFF) << bdShift);
+        if (typeof(TLen) != typeof(Len4))
             mask &= Vector128.LessThanOrEqual(Vector128.Max(Vector128.Abs(p2 - p1), Vector128.Abs(q2 - q1)), limitBd);
-        }
-        if (filterLen >= 8)
-        {
-            p3 = t[4];
-            q3 = t[11];
+        if ((typeof(TLen) == typeof(Len8) || typeof(TLen) == typeof(Len16)))
             mask &= Vector128.LessThanOrEqual(Vector128.Max(Vector128.Abs(p3 - p2), Vector128.Abs(q3 - q2)), limitBd);
-        }
-        if (mask == Vector128<int>.Zero)
+        if (mask == Vector128<short>.Zero)
             return;
 
-        var threshBd = Vector128.Create(thresh << bdShift);
-        var hev = Vector128.GreaterThan(Vector128.Max(ap1p0, aq1q0), threshBd);
+        var hev = Vector128.GreaterThan(m10, Lanes(limA >> 16, limB >> 16) << bdShift);
 
-        Vector128<int> flat = Vector128<int>.Zero;
-        if (filterSize >= 8)
+        // Flat lanes (filter size 8 or more) take a wide filter, the others the narrow one; 16-tap lanes that are also
+        // flat2 the 16-tap filter. Every filter computes from the original taps; the results r* start as the
+        // originals and take each filter's outputs in its lanes only (the lane sets are disjoint).
+        Vector128<short> narrowMask = mask, flat = default, flat2 = default;
+        if (typeof(TLen) != typeof(Len4))
         {
-            var d = Vector128.Max(Vector128.Max(ap1p0, aq1q0), Vector128.Max(Vector128.Abs(p2 - p0), Vector128.Abs(q2 - q0)));
-            if (filterLen >= 8)
+            var d = Vector128.Max(m10, Vector128.Max(Vector128.Abs(p2 - p0), Vector128.Abs(q2 - q0)));
+            if ((typeof(TLen) == typeof(Len8) || typeof(TLen) == typeof(Len16)))
                 d = Vector128.Max(d, Vector128.Max(Vector128.Abs(p3 - p0), Vector128.Abs(q3 - q0)));
+            var flatThresh = Vector128.Create((short)(1 << bdShift));
             flat = Vector128.LessThanOrEqual(d, flatThresh) & mask;
-        }
-        var narrowMask = mask & ~flat;
-
-        // Each filter writes its outputs in its own lanes only; the lane sets are disjoint, so a later filter reads
-        // the original taps in every lane it keeps.
-        if (narrowMask != Vector128<int>.Zero)
-            Narrow(ref t, narrowMask, hev, bitDepth, p1, p0, q0, q1);
-
-        if (flat != Vector128<int>.Zero)
-        {
-            if (filterLen == 6)
+            narrowMask = mask & ~flat;
+            if (typeof(TLen) == typeof(Len16) && flat != Vector128<short>.Zero)
             {
-                Wide6(ref t, flat);
-            }
-            else
-            {
-                Vector128<int> flat2 = Vector128<int>.Zero;
-                if (filterSize >= 16)
-                {
-                    var d2 = Vector128.Max(
-                        Vector128.Max(Vector128.Abs(t[3] - p0), Vector128.Abs(t[12] - q0)),
-                        Vector128.Max(Vector128.Max(Vector128.Abs(t[2] - p0), Vector128.Abs(t[13] - q0)),
-                                      Vector128.Max(Vector128.Abs(t[1] - p0), Vector128.Abs(t[14] - q0))));
-                    flat2 = Vector128.LessThanOrEqual(d2, flatThresh) & flat;
-                }
-                var wide8 = flat & ~flat2;
-                if (wide8 != Vector128<int>.Zero)
-                    Wide8(ref t, wide8);
-                if (flat2 != Vector128<int>.Zero)
-                    Wide16(ref t, flat2);
+                var d2 = Vector128.Max(
+                    Vector128.Max(Vector128.Abs(p4 - p0), Vector128.Abs(q4 - q0)),
+                    Vector128.Max(Vector128.Max(Vector128.Abs(p5 - p0), Vector128.Abs(q5 - q0)),
+                                  Vector128.Max(Vector128.Abs(p6 - p0), Vector128.Abs(q6 - q0))));
+                flat2 = Vector128.LessThanOrEqual(d2, flatThresh) & flat;
             }
         }
 
-        if (transpose)
+        Vector128<short> rp5 = p5, rp4 = p4, rp3 = p3, rp2 = p2, rp1 = p1, rp0 = p0;
+        Vector128<short> rq0 = q0, rq1 = q1, rq2 = q2, rq3 = q3, rq4 = q4, rq5 = q5;
+
+        if (narrowMask != Vector128<short>.Zero)
         {
-            if (w == 8)
+            // §7.14.6.3 on signed samples (p - half), with Clip3 to the signed range.
+            int halfS = 1 << (bitDepth - 1);
+            var half = Vector128.Create((short)halfS);
+            var min = Vector128.Create((short)-halfS);
+            var max = Vector128.Create((short)(halfS - 1));
+            var ps1 = p1 - half;
+            var ps0 = p0 - half;
+            var qs0 = q0 - half;
+            var qs1 = q1 - half;
+            var filter = hev & Vector128.Min(Vector128.Max(ps1 - qs1, min), max);
+            var dq = qs0 - ps0;
+            filter = Vector128.Min(Vector128.Max(filter + dq + dq + dq, min), max);
+            var filter1 = Vector128.ShiftRightArithmetic(Vector128.Min(filter + Vector128.Create((short)4), max), 3);
+            var filter2 = Vector128.ShiftRightArithmetic(Vector128.Min(filter + Vector128.Create((short)3), max), 3);
+            var f = Vector128.ShiftRightArithmetic(filter1 + Vector128<short>.One, 1);
+            var m2 = narrowMask & ~hev;
+            rq0 = Vector128.ConditionalSelect(narrowMask, Vector128.Min(Vector128.Max(qs0 - filter1, min), max) + half, q0);
+            rp0 = Vector128.ConditionalSelect(narrowMask, Vector128.Min(Vector128.Max(ps0 + filter2, min), max) + half, p0);
+            rq1 = Vector128.ConditionalSelect(m2, Vector128.Min(Vector128.Max(qs1 - f, min), max) + half, q1);
+            rp1 = Vector128.ConditionalSelect(m2, Vector128.Min(Vector128.Max(ps1 + f, min), max) + half, p1);
+        }
+
+        // The wide filters of §7.14.6.4 written out: output i is Round2 of the taps s[Clip3(-(n + 1), n, i + j)] over
+        // j in [-n, n], weight 2 for |j| <= n2 and 1 otherwise. The sums below are those weights collected per tap (the
+        // same integers added, modulo 2^16 in unsigned lanes), so they equal the scalar sliding window exactly.
+        if (typeof(TLen) == typeof(Len6) && flat != Vector128<short>.Zero)
+        {
+            // Chroma 6-tap (n = 2, n2 = 1, log2 3): p1..q1.
+            Vector128<ushort> up2 = p2.AsUInt16(), up1 = p1.AsUInt16(), up0 = p0.AsUInt16();
+            Vector128<ushort> uq0 = q0.AsUInt16(), uq1 = q1.AsUInt16(), uq2 = q2.AsUInt16();
+            var r = Vector128.Create((ushort)4);
+            rp1 = Vector128.ConditionalSelect(flat, Vector128.ShiftRightLogical(up2 + up2 + up2 + ((up1 + up0) << 1) + uq0 + r, 3).AsInt16(), rp1);
+            rp0 = Vector128.ConditionalSelect(flat, Vector128.ShiftRightLogical(up2 + ((up1 + up0 + uq0) << 1) + uq1 + r, 3).AsInt16(), rp0);
+            rq0 = Vector128.ConditionalSelect(flat, Vector128.ShiftRightLogical(up1 + ((up0 + uq0 + uq1) << 1) + uq2 + r, 3).AsInt16(), rq0);
+            rq1 = Vector128.ConditionalSelect(flat, Vector128.ShiftRightLogical(up0 + ((uq0 + uq1) << 1) + uq2 + uq2 + uq2 + r, 3).AsInt16(), rq1);
+        }
+
+        var wide8 = flat & ~flat2;
+        if ((typeof(TLen) == typeof(Len8) || typeof(TLen) == typeof(Len16)) && wide8 != Vector128<short>.Zero)
+        {
+            // Luma 8-tap (n = 3, n2 = 0, log2 3): p2..q2.
+            Vector128<ushort> up3 = p3.AsUInt16(), up2 = p2.AsUInt16(), up1 = p1.AsUInt16(), up0 = p0.AsUInt16();
+            Vector128<ushort> uq0 = q0.AsUInt16(), uq1 = q1.AsUInt16(), uq2 = q2.AsUInt16(), uq3 = q3.AsUInt16();
+            var r = Vector128.Create((ushort)4);
+            rp2 = Vector128.ConditionalSelect(wide8, Vector128.ShiftRightLogical(up3 + up3 + up3 + (up2 << 1) + up1 + up0 + uq0 + r, 3).AsInt16(), rp2);
+            rp1 = Vector128.ConditionalSelect(wide8, Vector128.ShiftRightLogical(((up3 + up1) << 1) + up2 + up0 + uq0 + uq1 + r, 3).AsInt16(), rp1);
+            rp0 = Vector128.ConditionalSelect(wide8, Vector128.ShiftRightLogical(up3 + up2 + up1 + (up0 << 1) + uq0 + uq1 + uq2 + r, 3).AsInt16(), rp0);
+            rq0 = Vector128.ConditionalSelect(wide8, Vector128.ShiftRightLogical(up2 + up1 + up0 + (uq0 << 1) + uq1 + uq2 + uq3 + r, 3).AsInt16(), rq0);
+            rq1 = Vector128.ConditionalSelect(wide8, Vector128.ShiftRightLogical(up1 + up0 + uq0 + ((uq1 + uq3) << 1) + uq2 + r, 3).AsInt16(), rq1);
+            rq2 = Vector128.ConditionalSelect(wide8, Vector128.ShiftRightLogical(up0 + uq0 + uq1 + (uq2 << 1) + uq3 + uq3 + uq3 + r, 3).AsInt16(), rq2);
+        }
+
+        if (typeof(TLen) == typeof(Len16) && flat2 != Vector128<short>.Zero)
+        {
+            // Luma 16-tap (n = 6, n2 = 1, log2 4): p5..q5. sum is the weight-1 window over s[Clip3(-7, 6, i + j)],
+            // j in [-6, 6], sliding one tap per output; the weight-2 taps add s[i - 1] + s[i] + s[i + 1] once more.
+            Vector128<ushort> up6 = p6.AsUInt16(), up5 = p5.AsUInt16(), up4 = p4.AsUInt16(), up3 = p3.AsUInt16();
+            Vector128<ushort> up2 = p2.AsUInt16(), up1 = p1.AsUInt16(), up0 = p0.AsUInt16();
+            Vector128<ushort> uq0 = q0.AsUInt16(), uq1 = q1.AsUInt16(), uq2 = q2.AsUInt16(), uq3 = q3.AsUInt16();
+            Vector128<ushort> uq4 = q4.AsUInt16(), uq5 = q5.AsUInt16(), uq6 = q6.AsUInt16();
+            var sum = (up6 << 2) + (up6 << 1) + up5 + up4 + up3 + up2 + up1 + up0 + uq0 + Vector128.Create((ushort)8); // i = -6: taps -12 .. 0
+            rp5 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + up6 + up5 + up4, 4).AsInt16(), rp5);
+            sum += uq1 - up6; // i = -5: drops tap -12 (p6), adds 1
+            rp4 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + up5 + up4 + up3, 4).AsInt16(), rp4);
+            sum += uq2 - up6;
+            rp3 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + up4 + up3 + up2, 4).AsInt16(), rp3);
+            sum += uq3 - up6;
+            rp2 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + up3 + up2 + up1, 4).AsInt16(), rp2);
+            sum += uq4 - up6;
+            rp1 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + up2 + up1 + up0, 4).AsInt16(), rp1);
+            sum += uq5 - up6;
+            rp0 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + up1 + up0 + uq0, 4).AsInt16(), rp0);
+            sum += uq6 - up6; // i = 0: drops tap -7 (p6), adds 6
+            rq0 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + up0 + uq0 + uq1, 4).AsInt16(), rq0);
+            sum += uq6 - up5; // i = 1: drops -6, adds 7 -> 6
+            rq1 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + uq0 + uq1 + uq2, 4).AsInt16(), rq1);
+            sum += uq6 - up4;
+            rq2 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + uq1 + uq2 + uq3, 4).AsInt16(), rq2);
+            sum += uq6 - up3;
+            rq3 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + uq2 + uq3 + uq4, 4).AsInt16(), rq3);
+            sum += uq6 - up2;
+            rq4 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + uq3 + uq4 + uq5, 4).AsInt16(), rq4);
+            sum += uq6 - up1;
+            rq5 = Vector128.ConditionalSelect(flat2, Vector128.ShiftRightLogical(sum + uq4 + uq5 + uq6, 4).AsInt16(), rq5);
+        }
+
+        if (typeof(TDir) == typeof(Vertical) && (Sse2.IsSupported || AdvSimd.Arm64.IsSupported))
+        {
+            if (typeof(TLen) == typeof(Len4))
             {
-                StoreTransposed(ref b, pos - 8, stride, ref t[0]);
-                StoreTransposed(ref b, pos, stride, ref t[8]);
+                StoreTransposed4(ref b, posA - 2, posB - 2, stride, rp1, rp0, rq0, rq1);
+            }
+            else if (typeof(TLen) == typeof(Len16))
+            {
+                StoreTransposed8(ref b, posA - 8, posB - 8, stride, p7, p6, rp5, rp4, rp3, rp2, rp1, rp0);
+                StoreTransposed8(ref b, posA, posB, stride, rq0, rq1, rq2, rq3, rq4, rq5, q6, q7);
             }
             else
             {
-                StoreTransposed(ref b, pos - 4, stride, ref t[4]);
+                StoreTransposed8(ref b, posA - 4, posB - 4, stride, p3, rp2, rp1, rp0, rq0, rq1, rq2, q3);
             }
             return;
         }
 
-        // Narrow changes p1..q1, the wide filters at most p5..q5 (taps -6 .. 5).
-        int written = filterSize >= 16 ? 6 : filterLen == 8 ? 3 : 2;
-        for (int k = -written; k < written; k++)
+        // Narrow changes p1..q1, the 6-tap filter too, the 8-tap one p2..q2, the 16-tap one p5..q5.
+        if (typeof(TDir) == typeof(Vertical))
         {
-            if (vertical)
-                Scatter(ref b, pos + k, stride, t[k + 8]);
-            else
-                Store4(ref b, pos + k * stride, t[k + 8]);
+            Scatter(ref b, posA - 2, posB - 2, stride, rp1);
+            Scatter(ref b, posA - 1, posB - 1, stride, rp0);
+            Scatter(ref b, posA, posB, stride, rq0);
+            Scatter(ref b, posA + 1, posB + 1, stride, rq1);
+            if ((typeof(TLen) == typeof(Len8) || typeof(TLen) == typeof(Len16)))
+            {
+                Scatter(ref b, posA - 3, posB - 3, stride, rp2);
+                Scatter(ref b, posA + 2, posB + 2, stride, rq2);
+            }
+            if (typeof(TLen) == typeof(Len16))
+            {
+                Scatter(ref b, posA - 6, posB - 6, stride, rp5);
+                Scatter(ref b, posA - 5, posB - 5, stride, rp4);
+                Scatter(ref b, posA - 4, posB - 4, stride, rp3);
+                Scatter(ref b, posA + 3, posB + 3, stride, rq3);
+                Scatter(ref b, posA + 4, posB + 4, stride, rq4);
+                Scatter(ref b, posA + 5, posB + 5, stride, rq5);
+            }
+            return;
+        }
+        StorePair(ref b, posA - 2 * stride, posB - 2 * stride, rp1);
+        StorePair(ref b, posA - stride, posB - stride, rp0);
+        StorePair(ref b, posA, posB, rq0);
+        StorePair(ref b, posA + stride, posB + stride, rq1);
+        if ((typeof(TLen) == typeof(Len8) || typeof(TLen) == typeof(Len16)))
+        {
+            StorePair(ref b, posA - 3 * stride, posB - 3 * stride, rp2);
+            StorePair(ref b, posA + 2 * stride, posB + 2 * stride, rq2);
+        }
+        if (typeof(TLen) == typeof(Len16))
+        {
+            StorePair(ref b, posA - 6 * stride, posB - 6 * stride, rp5);
+            StorePair(ref b, posA - 5 * stride, posB - 5 * stride, rp4);
+            StorePair(ref b, posA - 4 * stride, posB - 4 * stride, rp3);
+            StorePair(ref b, posA + 3 * stride, posB + 3 * stride, rq3);
+            StorePair(ref b, posA + 4 * stride, posB + 4 * stride, rq4);
+            StorePair(ref b, posA + 5 * stride, posB + 5 * stride, rq5);
         }
     }
 
-    private static void Narrow(ref Taps t, Vector128<int> m, Vector128<int> hev, int bitDepth,
-        Vector128<int> p1, Vector128<int> p0, Vector128<int> q0, Vector128<int> q1)
+    /// <summary>Lanes 0-3 <paramref name="a"/>, lanes 4-7 <paramref name="b"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<short> Lanes(int a, int b) =>
+        Vector128.Create((ulong)(ushort)a * 0x0001_0001_0001_0001UL, (ulong)(ushort)b * 0x0001_0001_0001_0001UL).AsInt16();
+
+    /// <summary>Tap k (p0 is k = -1) of both segments: across rows for a horizontal edge, gathered for a vertical one.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<short> Tap<T, TDir>(ref T b, int posA, int posB, int stride, int k)
+        where T : unmanaged where TDir : struct, IEdgeDirection =>
+        typeof(TDir) == typeof(Vertical) ? Gather(ref b, posA + k, posB + k, stride) : LoadPair(ref b, posA + k * stride, posB + k * stride);
+
+    /// <summary>
+    /// Four samples of each of segment A's four rows (from <paramref name="ia"/>) and segment B's, transposed: column c
+    /// in cc, A's rows in lanes 0-3 and B's in lanes 4-7.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void LoadTransposed4<T>(ref T b, int ia, int ib, int stride,
+        out Vector128<short> c0, out Vector128<short> c1, out Vector128<short> c2, out Vector128<short> c3)
+        where T : unmanaged
     {
-        int halfS = 1 << (bitDepth - 1);
-        var half = Vector128.Create(halfS);
-        var min = Vector128.Create(-halfS);
-        var max = Vector128.Create(halfS - 1);
-
-        var ps1 = p1 - half;
-        var ps0 = p0 - half;
-        var qs0 = q0 - half;
-        var qs1 = q1 - half;
-
-        var filter = hev & Vector128.Clamp(ps1 - qs1, min, max);
-        filter = Vector128.Clamp(filter + (qs0 - ps0) * 3, min, max);
-        var filter1 = Vector128.ShiftRightArithmetic(Vector128.Clamp(filter + Vector128.Create(4), min, max), 3);
-        var filter2 = Vector128.ShiftRightArithmetic(Vector128.Clamp(filter + Vector128.Create(3), min, max), 3);
-
-        t[8] = Vector128.ConditionalSelect(m, Vector128.Clamp(qs0 - filter1, min, max) + half, t[8]);
-        t[7] = Vector128.ConditionalSelect(m, Vector128.Clamp(ps0 + filter2, min, max) + half, t[7]);
-
-        var m2 = m & ~hev;
-        var f = Vector128.ShiftRightArithmetic(filter1 + Vector128<int>.One, 1);
-        t[9] = Vector128.ConditionalSelect(m2, Vector128.Clamp(qs1 - f, min, max) + half, t[9]);
-        t[6] = Vector128.ConditionalSelect(m2, Vector128.Clamp(ps1 + f, min, max) + half, t[6]);
+        var v0 = LoadPair(ref b, ia, ib).AsUInt16(); // row 0 of A | row 0 of B
+        var v1 = LoadPair(ref b, ia + stride, ib + stride).AsUInt16();
+        var v2 = LoadPair(ref b, ia + 2 * stride, ib + 2 * stride).AsUInt16();
+        var v3 = LoadPair(ref b, ia + 3 * stride, ib + 3 * stride).AsUInt16();
+        var a0 = Zip1(v0, v1).AsUInt32(); // A0c0 A1c0 A0c1 A1c1 .. A0c3 A1c3
+        var a1 = Zip2(v0, v1).AsUInt32(); // the same of B
+        var a2 = Zip1(v2, v3).AsUInt32(); // A2, A3
+        var a3 = Zip2(v2, v3).AsUInt32();
+        var b0 = Zip1(a0, a2).AsUInt64(); // A rows 0..3 of column 0 | of column 1
+        var b1 = Zip2(a0, a2).AsUInt64(); // columns 2, 3
+        var b2 = Zip1(a1, a3).AsUInt64(); // B: columns 0, 1
+        var b3 = Zip2(a1, a3).AsUInt64();
+        c0 = Zip1(b0, b2).AsInt16();
+        c1 = Zip2(b0, b2).AsInt16();
+        c2 = Zip1(b1, b3).AsInt16();
+        c3 = Zip2(b1, b3).AsInt16();
     }
 
-    // The wide filters of §7.14.6.4 written out: output i is Round2 of the taps s[Clip3(-(n + 1), n, i + j)] over
-    // j in [-n, n], weight 2 for |j| <= n2 and 1 otherwise. The sums below are those weights collected per tap (the
-    // same integers added), so they equal the scalar sliding window exactly.
-
-    /// <summary>Chroma 6-tap (n = 2, n2 = 1, log2 3): p1..q1.</summary>
-    private static void Wide6(ref Taps t, Vector128<int> m)
+    /// <summary>The inverse of <see cref="LoadTransposed4"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreTransposed4<T>(ref T b, int ia, int ib, int stride,
+        Vector128<short> c0, Vector128<short> c1, Vector128<short> c2, Vector128<short> c3)
+        where T : unmanaged
     {
-        Vector128<int> p2 = t[5], p1 = t[6], p0 = t[7], q0 = t[8], q1 = t[9], q2 = t[10];
-        var r = Vector128.Create(4);
-        var op1 = Vector128.ShiftRightArithmetic(p2 * 3 + ((p1 + p0) << 1) + q0 + r, 3);
-        var op0 = Vector128.ShiftRightArithmetic(p2 + ((p1 + p0 + q0) << 1) + q1 + r, 3);
-        var oq0 = Vector128.ShiftRightArithmetic(p1 + ((p0 + q0 + q1) << 1) + q2 + r, 3);
-        var oq1 = Vector128.ShiftRightArithmetic(p0 + ((q0 + q1) << 1) + q2 * 3 + r, 3);
-        t[6] = Vector128.ConditionalSelect(m, op1, p1);
-        t[7] = Vector128.ConditionalSelect(m, op0, p0);
-        t[8] = Vector128.ConditionalSelect(m, oq0, q0);
-        t[9] = Vector128.ConditionalSelect(m, oq1, q1);
-    }
-
-    /// <summary>Luma 8-tap (n = 3, n2 = 0, log2 3): p2..q2.</summary>
-    private static void Wide8(ref Taps t, Vector128<int> m)
-    {
-        Vector128<int> p3 = t[4], p2 = t[5], p1 = t[6], p0 = t[7], q0 = t[8], q1 = t[9], q2 = t[10], q3 = t[11];
-        var r = Vector128.Create(4);
-        var op2 = Vector128.ShiftRightArithmetic(p3 * 3 + (p2 << 1) + p1 + p0 + q0 + r, 3);
-        var op1 = Vector128.ShiftRightArithmetic(((p3 + p1) << 1) + p2 + p0 + q0 + q1 + r, 3);
-        var op0 = Vector128.ShiftRightArithmetic(p3 + p2 + p1 + (p0 << 1) + q0 + q1 + q2 + r, 3);
-        var oq0 = Vector128.ShiftRightArithmetic(p2 + p1 + p0 + (q0 << 1) + q1 + q2 + q3 + r, 3);
-        var oq1 = Vector128.ShiftRightArithmetic(p1 + p0 + q0 + ((q1 + q3) << 1) + q2 + r, 3);
-        var oq2 = Vector128.ShiftRightArithmetic(p0 + q0 + q1 + (q2 << 1) + q3 * 3 + r, 3);
-        t[5] = Vector128.ConditionalSelect(m, op2, p2);
-        t[6] = Vector128.ConditionalSelect(m, op1, p1);
-        t[7] = Vector128.ConditionalSelect(m, op0, p0);
-        t[8] = Vector128.ConditionalSelect(m, oq0, q0);
-        t[9] = Vector128.ConditionalSelect(m, oq1, q1);
-        t[10] = Vector128.ConditionalSelect(m, oq2, q2);
+        var e0 = Zip1(c0.AsUInt16(), c1.AsUInt16()).AsUInt32(); // A0c0 A0c1 A1c0 A1c1 .. A3c0 A3c1
+        var e1 = Zip2(c0.AsUInt16(), c1.AsUInt16()).AsUInt32(); // B
+        var e2 = Zip1(c2.AsUInt16(), c3.AsUInt16()).AsUInt32(); // A: columns 2, 3
+        var e3 = Zip2(c2.AsUInt16(), c3.AsUInt16()).AsUInt32();
+        var f0 = Zip1(e0, e2).AsUInt64(); // row A0 | row A1
+        var f1 = Zip2(e0, e2).AsUInt64(); // A2 | A3
+        var f2 = Zip1(e1, e3).AsUInt64(); // B0 | B1
+        var f3 = Zip2(e1, e3).AsUInt64(); // B2 | B3
+        // Row i of A with row i of B: lanes 0-3 to ia + i * stride, 4-7 to ib + i * stride.
+        StorePair(ref b, ia, ib, Zip1(f0, f2).AsInt16());
+        StorePair(ref b, ia + stride, ib + stride, Zip2(f0, f2).AsInt16());
+        StorePair(ref b, ia + 2 * stride, ib + 2 * stride, Zip1(f1, f3).AsInt16());
+        StorePair(ref b, ia + 3 * stride, ib + 3 * stride, Zip2(f1, f3).AsInt16());
     }
 
     /// <summary>
-    /// Luma 16-tap (n = 6, n2 = 1, log2 4): p5..q5. sum is the weight-1 window over s[Clip3(-7, 6, i + j)], j in
-    /// [-6, 6], sliding one tap per output; the weight-2 taps add s[i - 1] + s[i] + s[i + 1] once more.
-    /// </summary>
-    private static void Wide16(ref Taps t, Vector128<int> m)
-    {
-        Vector128<int> p6 = t[1], p5 = t[2], p4 = t[3], p3 = t[4], p2 = t[5], p1 = t[6], p0 = t[7];
-        Vector128<int> q0 = t[8], q1 = t[9], q2 = t[10], q3 = t[11], q4 = t[12], q5 = t[13], q6 = t[14];
-        var r = Vector128.Create(8);
-        var sum = p6 * 6 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + r; // i = -6: taps -12 .. 0
-        var op5 = Vector128.ShiftRightArithmetic(sum + p6 + p5 + p4, 4);
-        sum += q1 - p6;                                            // i = -5: drops tap -12 (p6), adds 1
-        var op4 = Vector128.ShiftRightArithmetic(sum + p5 + p4 + p3, 4);
-        sum += q2 - p6;
-        var op3 = Vector128.ShiftRightArithmetic(sum + p4 + p3 + p2, 4);
-        sum += q3 - p6;
-        var op2 = Vector128.ShiftRightArithmetic(sum + p3 + p2 + p1, 4);
-        sum += q4 - p6;
-        var op1 = Vector128.ShiftRightArithmetic(sum + p2 + p1 + p0, 4);
-        sum += q5 - p6;
-        var op0 = Vector128.ShiftRightArithmetic(sum + p1 + p0 + q0, 4);
-        sum += q6 - p6;                                            // i = 0: drops tap -7 (p6), adds 6
-        var oq0 = Vector128.ShiftRightArithmetic(sum + p0 + q0 + q1, 4);
-        sum += q6 - p5;                                            // i = 1: drops -6, adds 7 -> 6
-        var oq1 = Vector128.ShiftRightArithmetic(sum + q0 + q1 + q2, 4);
-        sum += q6 - p4;
-        var oq2 = Vector128.ShiftRightArithmetic(sum + q1 + q2 + q3, 4);
-        sum += q6 - p3;
-        var oq3 = Vector128.ShiftRightArithmetic(sum + q2 + q3 + q4, 4);
-        sum += q6 - p2;
-        var oq4 = Vector128.ShiftRightArithmetic(sum + q3 + q4 + q5, 4);
-        sum += q6 - p1;
-        var oq5 = Vector128.ShiftRightArithmetic(sum + q4 + q5 + q6, 4);
-        t[2] = Vector128.ConditionalSelect(m, op5, p5);
-        t[3] = Vector128.ConditionalSelect(m, op4, p4);
-        t[4] = Vector128.ConditionalSelect(m, op3, p3);
-        t[5] = Vector128.ConditionalSelect(m, op2, p2);
-        t[6] = Vector128.ConditionalSelect(m, op1, p1);
-        t[7] = Vector128.ConditionalSelect(m, op0, p0);
-        t[8] = Vector128.ConditionalSelect(m, oq0, q0);
-        t[9] = Vector128.ConditionalSelect(m, oq1, q1);
-        t[10] = Vector128.ConditionalSelect(m, oq2, q2);
-        t[11] = Vector128.ConditionalSelect(m, oq3, q3);
-        t[12] = Vector128.ConditionalSelect(m, oq4, q4);
-        t[13] = Vector128.ConditionalSelect(m, oq5, q5);
-    }
-
-    /// <summary>
-    /// Eight columns of four rows starting at <paramref name="index"/>: column c becomes tap vector dst[c] (rows as
-    /// lanes), by the usual 16-bit, 32-bit interleave transpose.
-    /// Byte samples widen to 16-bit lanes as the rows load; <see cref="StoreTransposed"/> narrows them back.
+    /// Eight columns of segment A's four rows (from <paramref name="ia"/>) and segment B's four rows: column c in cc,
+    /// A's rows in lanes 0-3 and B's in lanes 4-7.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void LoadTransposed<T>(ref T b, int index, int stride, ref Vector128<int> dst)
+    private static void LoadTransposed8<T>(ref T b, int ia, int ib, int stride,
+        out Vector128<short> c0, out Vector128<short> c1, out Vector128<short> c2, out Vector128<short> c3,
+        out Vector128<short> c4, out Vector128<short> c5, out Vector128<short> c6, out Vector128<short> c7)
         where T : unmanaged
     {
-        var r0 = Px.Load8U16(ref Unsafe.Add(ref b, (nint)index));
-        var r1 = Px.Load8U16(ref Unsafe.Add(ref b, (nint)(index + stride)));
-        var r2 = Px.Load8U16(ref Unsafe.Add(ref b, (nint)(index + 2 * stride)));
-        var r3 = Px.Load8U16(ref Unsafe.Add(ref b, (nint)(index + 3 * stride)));
-        var a0 = Zip1(r0, r1).AsUInt32(); // r0c0 r1c0 r0c1 r1c1 r0c2 r1c2 r0c3 r1c3
-        var a1 = Zip1(r2, r3).AsUInt32();
-        var a2 = Zip2(r0, r1).AsUInt32(); // columns 4..7
-        var a3 = Zip2(r2, r3).AsUInt32();
-        var c01 = Zip1(a0, a1).AsUInt16(); // column 0 rows 0..3, column 1 rows 0..3
-        var c23 = Zip2(a0, a1).AsUInt16();
-        var c45 = Zip1(a2, a3).AsUInt16();
-        var c67 = Zip2(a2, a3).AsUInt16();
-        Unsafe.Add(ref dst, 0) = Vector128.WidenLower(c01).AsInt32();
-        Unsafe.Add(ref dst, 1) = Vector128.WidenUpper(c01).AsInt32();
-        Unsafe.Add(ref dst, 2) = Vector128.WidenLower(c23).AsInt32();
-        Unsafe.Add(ref dst, 3) = Vector128.WidenUpper(c23).AsInt32();
-        Unsafe.Add(ref dst, 4) = Vector128.WidenLower(c45).AsInt32();
-        Unsafe.Add(ref dst, 5) = Vector128.WidenUpper(c45).AsInt32();
-        Unsafe.Add(ref dst, 6) = Vector128.WidenLower(c67).AsInt32();
-        Unsafe.Add(ref dst, 7) = Vector128.WidenUpper(c67).AsInt32();
+        Transpose8x8(
+            Row8(ref b, ia), Row8(ref b, ia + stride), Row8(ref b, ia + 2 * stride), Row8(ref b, ia + 3 * stride),
+            Row8(ref b, ib), Row8(ref b, ib + stride), Row8(ref b, ib + 2 * stride), Row8(ref b, ib + 3 * stride),
+            out c0, out c1, out c2, out c3, out c4, out c5, out c6, out c7);
     }
 
-    /// <summary>The inverse of <see cref="LoadTransposed"/>: tap vectors src[0..7] back to four rows of eight samples.</summary>
+    /// <summary>The inverse of <see cref="LoadTransposed8"/> (B after A, so a segment paired with itself writes the same values twice).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StoreTransposed<T>(ref T b, int index, int stride, ref Vector128<int> src)
+    private static void StoreTransposed8<T>(ref T b, int ia, int ib, int stride,
+        Vector128<short> c0, Vector128<short> c1, Vector128<short> c2, Vector128<short> c3,
+        Vector128<short> c4, Vector128<short> c5, Vector128<short> c6, Vector128<short> c7)
         where T : unmanaged
     {
-        // Samples are in [0, 2^bitDepth), so the unsigned narrowing is exact.
-        var c01 = Vector128.Narrow(Unsafe.Add(ref src, 0).AsUInt32(), Unsafe.Add(ref src, 1).AsUInt32());
-        var c23 = Vector128.Narrow(Unsafe.Add(ref src, 2).AsUInt32(), Unsafe.Add(ref src, 3).AsUInt32());
-        var c45 = Vector128.Narrow(Unsafe.Add(ref src, 4).AsUInt32(), Unsafe.Add(ref src, 5).AsUInt32());
-        var c67 = Vector128.Narrow(Unsafe.Add(ref src, 6).AsUInt32(), Unsafe.Add(ref src, 7).AsUInt32());
-        var v0 = Zip1(c01, c23); // c0r0 c2r0 c0r1 c2r1 c0r2 c2r2 c0r3 c2r3
-        var v1 = Zip2(c01, c23); // c1r0 c3r0 ...
-        var v2 = Zip1(c45, c67);
-        var v3 = Zip2(c45, c67);
-        var w0 = Zip1(v0, v1).AsUInt64(); // row 0 c0..c3 | row 1 c0..c3
-        var w1 = Zip2(v0, v1).AsUInt64(); // row 2 | row 3
-        var w2 = Zip1(v2, v3).AsUInt64(); // row 0 c4..c7 | row 1 c4..c7
-        var w3 = Zip2(v2, v3).AsUInt64();
-        Px.Store8U16(ref Unsafe.Add(ref b, (nint)index), Zip1(w0, w2).AsUInt16());
-        Px.Store8U16(ref Unsafe.Add(ref b, (nint)(index + stride)), Zip2(w0, w2).AsUInt16());
-        Px.Store8U16(ref Unsafe.Add(ref b, (nint)(index + 2 * stride)), Zip1(w1, w3).AsUInt16());
-        Px.Store8U16(ref Unsafe.Add(ref b, (nint)(index + 3 * stride)), Zip2(w1, w3).AsUInt16());
+        Transpose8x8(c0, c1, c2, c3, c4, c5, c6, c7,
+            out var a0, out var a1, out var a2, out var a3, out var b0, out var b1, out var b2, out var b3);
+        // Samples are in [0, 2^bitDepth), so a byte plane's narrowing is exact.
+        SetRow8(ref b, ia, a0);
+        SetRow8(ref b, ia + stride, a1);
+        SetRow8(ref b, ia + 2 * stride, a2);
+        SetRow8(ref b, ia + 3 * stride, a3);
+        SetRow8(ref b, ib, b0);
+        SetRow8(ref b, ib + stride, b1);
+        SetRow8(ref b, ib + 2 * stride, b2);
+        SetRow8(ref b, ib + 3 * stride, b3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<short> Row8<T>(ref T b, int index) where T : unmanaged =>
+        Px.Load8U16(ref Unsafe.Add(ref b, (nint)index)).AsInt16();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SetRow8<T>(ref T b, int index, Vector128<short> v) where T : unmanaged =>
+        Px.Store8U16(ref Unsafe.Add(ref b, (nint)index), v.AsUInt16());
+
+    /// <summary>Output c lane i = input row i lane c, by the 16-, 32- and 64-bit interleave stages.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose8x8(
+        Vector128<short> s0, Vector128<short> s1, Vector128<short> s2, Vector128<short> s3,
+        Vector128<short> s4, Vector128<short> s5, Vector128<short> s6, Vector128<short> s7,
+        out Vector128<short> c0, out Vector128<short> c1, out Vector128<short> c2, out Vector128<short> c3,
+        out Vector128<short> c4, out Vector128<short> c5, out Vector128<short> c6, out Vector128<short> c7)
+    {
+        var a0 = Zip1(s0.AsUInt16(), s1.AsUInt16()).AsUInt32(); // r0c0 r1c0 r0c1 r1c1 r0c2 r1c2 r0c3 r1c3
+        var a1 = Zip2(s0.AsUInt16(), s1.AsUInt16()).AsUInt32(); // columns 4..7
+        var a2 = Zip1(s2.AsUInt16(), s3.AsUInt16()).AsUInt32();
+        var a3 = Zip2(s2.AsUInt16(), s3.AsUInt16()).AsUInt32();
+        var a4 = Zip1(s4.AsUInt16(), s5.AsUInt16()).AsUInt32();
+        var a5 = Zip2(s4.AsUInt16(), s5.AsUInt16()).AsUInt32();
+        var a6 = Zip1(s6.AsUInt16(), s7.AsUInt16()).AsUInt32();
+        var a7 = Zip2(s6.AsUInt16(), s7.AsUInt16()).AsUInt32();
+        var b0 = Zip1(a0, a2).AsUInt64(); // rows 0..3 of column 0 | of column 1
+        var b1 = Zip2(a0, a2).AsUInt64(); // columns 2, 3
+        var b2 = Zip1(a1, a3).AsUInt64(); // columns 4, 5
+        var b3 = Zip2(a1, a3).AsUInt64(); // columns 6, 7
+        var b4 = Zip1(a4, a6).AsUInt64(); // rows 4..7 likewise
+        var b5 = Zip2(a4, a6).AsUInt64();
+        var b6 = Zip1(a5, a7).AsUInt64();
+        var b7 = Zip2(a5, a7).AsUInt64();
+        c0 = Zip1(b0, b4).AsInt16();
+        c1 = Zip2(b0, b4).AsInt16();
+        c2 = Zip1(b1, b5).AsInt16();
+        c3 = Zip2(b1, b5).AsInt16();
+        c4 = Zip1(b2, b6).AsInt16();
+        c5 = Zip2(b2, b6).AsInt16();
+        c6 = Zip1(b3, b7).AsInt16();
+        c7 = Zip2(b3, b7).AsInt16();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -356,30 +556,54 @@ internal static partial class Av1LoopFilter
     private static Vector128<ulong> Zip2(Vector128<ulong> a, Vector128<ulong> b) =>
         Sse2.IsSupported ? Sse2.UnpackHigh(a, b) : AdvSimd.Arm64.ZipHigh(a, b);
 
-    /// <summary>Four adjacent samples, widened.</summary>
+    /// <summary>Four adjacent samples at <paramref name="ia"/> (lanes 0-3) and four at <paramref name="ib"/> (lanes 4-7).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<int> Load4<T>(ref T b, int index) where T : unmanaged =>
-        Px.Load4(ref Unsafe.Add(ref b, (nint)index));
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Store4<T>(ref T b, int index, Vector128<int> v) where T : unmanaged =>
-        Px.Store4(ref Unsafe.Add(ref b, (nint)index), v);
-
-    /// <summary>Four samples one row apart (a vertical edge's tap where the rows cannot be transposed).</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<int> Gather<T>(ref T b, int index, int stride) where T : unmanaged => Vector128.Create(
-        Px.Get(Unsafe.Add(ref b, (nint)index)),
-        Px.Get(Unsafe.Add(ref b, (nint)(index + stride))),
-        Px.Get(Unsafe.Add(ref b, (nint)(index + 2 * stride))),
-        Px.Get(Unsafe.Add(ref b, (nint)(index + 3 * stride))));
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Scatter<T>(ref T b, int index, int stride, Vector128<int> v) where T : unmanaged
+    private static Vector128<short> LoadPair<T>(ref T b, int ia, int ib) where T : unmanaged
     {
-        Unsafe.Add(ref b, (nint)index) = Px.Make<T>(v.GetElement(0));
-        Unsafe.Add(ref b, (nint)(index + stride)) = Px.Make<T>(v.GetElement(1));
-        Unsafe.Add(ref b, (nint)(index + 2 * stride)) = Px.Make<T>(v.GetElement(2));
-        Unsafe.Add(ref b, (nint)(index + 3 * stride)) = Px.Make<T>(v.GetElement(3));
+        if (typeof(T) == typeof(byte))
+        {
+            ulong lo = Unsafe.ReadUnaligned<uint>(ref Unsafe.As<T, byte>(ref Unsafe.Add(ref b, (nint)ia)));
+            ulong hi = Unsafe.ReadUnaligned<uint>(ref Unsafe.As<T, byte>(ref Unsafe.Add(ref b, (nint)ib)));
+            return Vector128.WidenLower(Vector128.CreateScalarUnsafe(lo | hi << 32).AsByte()).AsInt16();
+        }
+        return Vector128.Create(
+            Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<T, byte>(ref Unsafe.Add(ref b, (nint)ia))),
+            Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<T, byte>(ref Unsafe.Add(ref b, (nint)ib)))).AsInt16();
+    }
+
+    /// <summary>The inverse of <see cref="LoadPair"/> (B after A, so a segment paired with itself writes the same values twice).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePair<T>(ref T b, int ia, int ib, Vector128<short> v) where T : unmanaged
+    {
+        if (typeof(T) == typeof(byte))
+        {
+            ulong n = Vector128.Narrow(v.AsUInt16(), v.AsUInt16()).AsUInt64().ToScalar();
+            Unsafe.WriteUnaligned(ref Unsafe.As<T, byte>(ref Unsafe.Add(ref b, (nint)ia)), (uint)n);
+            Unsafe.WriteUnaligned(ref Unsafe.As<T, byte>(ref Unsafe.Add(ref b, (nint)ib)), (uint)(n >> 32));
+            return;
+        }
+        Unsafe.WriteUnaligned(ref Unsafe.As<T, byte>(ref Unsafe.Add(ref b, (nint)ia)), v.AsUInt64().ToScalar());
+        Unsafe.WriteUnaligned(ref Unsafe.As<T, byte>(ref Unsafe.Add(ref b, (nint)ib)), v.AsUInt64().GetElement(1));
+    }
+
+    /// <summary>Four samples one row apart from each segment (a vertical edge's tap where rows cannot be transposed).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<short> Gather<T>(ref T b, int ia, int ib, int stride) where T : unmanaged => Vector128.Create(
+        (short)Px.Get(Unsafe.Add(ref b, (nint)ia)),
+        (short)Px.Get(Unsafe.Add(ref b, (nint)(ia + stride))),
+        (short)Px.Get(Unsafe.Add(ref b, (nint)(ia + 2 * stride))),
+        (short)Px.Get(Unsafe.Add(ref b, (nint)(ia + 3 * stride))),
+        (short)Px.Get(Unsafe.Add(ref b, (nint)ib)),
+        (short)Px.Get(Unsafe.Add(ref b, (nint)(ib + stride))),
+        (short)Px.Get(Unsafe.Add(ref b, (nint)(ib + 2 * stride))),
+        (short)Px.Get(Unsafe.Add(ref b, (nint)(ib + 3 * stride))));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Scatter<T>(ref T b, int ia, int ib, int stride, Vector128<short> v) where T : unmanaged
+    {
+        for (int i = 0; i < 4; i++)
+            Unsafe.Add(ref b, (nint)(ia + i * stride)) = Px.Make<T>(v.GetElement(i));
+        for (int i = 0; i < 4; i++)
+            Unsafe.Add(ref b, (nint)(ib + i * stride)) = Px.Make<T>(v.GetElement(i + 4));
     }
 }
-

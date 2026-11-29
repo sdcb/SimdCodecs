@@ -76,17 +76,19 @@ internal static partial class Av1LoopFilter
 
             var e = new PlaneEdges<T>(seq, fh, pic, st, levels, plane);
 
-            // Pass 0: vertical edges (rows are independent — each row band writes only horizontal samples on its rows).
+            // Pass 0: vertical edges (rows are independent — each row band writes only horizontal samples on its rows),
+            // two rows at a time so their edges can be filtered in pairs.
             int rowStep = 1 << e.SubY;
             int rowCount = (miRows + rowStep - 1) / rowStep;
+            int pairCount = (rowCount + 1) / 2;
             if (rowCount >= 32)
             {
-                Parallel.For(0, rowCount, AvifDiagnostics.ParallelOptions, rowIdx => e.VerticalRow(rowIdx * rowStep));
+                Parallel.For(0, pairCount, AvifDiagnostics.ParallelOptions, i => e.VerticalRows(2 * i * rowStep, rowStep));
             }
             else
             {
-                for (int row = 0; row < miRows; row += rowStep)
-                    e.VerticalRow(row);
+                for (int i = 0; i < pairCount; i++)
+                    e.VerticalRows(2 * i * rowStep, rowStep);
             }
 
             // Pass 1: horizontal edges (columns are independent — each column writes only vertical samples on its columns).
@@ -167,10 +169,82 @@ internal static partial class Av1LoopFilter
             return _levels.Levels[lfIdx][_st.SegmentIds[idx] * 16 + key];
         }
 
-        internal void VerticalRow(int row)
+        /// <summary>Ints per collected edge: its sample index, then its limits | filter size &lt;&lt; 24.</summary>
+        private const int EdgeInts = 2;
+
+        /// <summary>Edge buckets by filter length: 4 taps, 6 or 8 (one plane has only one of them), 16.</summary>
+        private const int Buckets = 3;
+
+        private int Bucket(int filterSize)
+        {
+            int len = FilterLength(filterSize, _plane);
+            return len == 4 ? 0 : len == 16 ? 2 : 1;
+        }
+
+        /// <summary>
+        /// The vertical edges of MI rows <paramref name="row"/> and <paramref name="row"/> + <paramref name="rowStep"/>
+        /// (if inside the frame). The two rows do not touch each other's samples, so an edge of one is filtered
+        /// together with an edge of the other of the same filter length (see the pair kernel on why the edges of one
+        /// row may be taken in any order).
+        /// </summary>
+        internal void VerticalRows(int row, int rowStep)
+        {
+            int cap = ((_miCols + (1 << SubX) - 1) >> SubX) * EdgeInts;
+            int[] rent = System.Buffers.ArrayPool<int>.Shared.Rent(2 * Buckets * cap);
+            Span<int> counts = stackalloc int[2 * Buckets];
+            counts.Clear();
+            Span<int> all = rent.AsSpan(0, 2 * Buckets * cap);
+            CollectVertical(row, all[..(Buckets * cap)], cap, counts[..Buckets]);
+            CollectVertical(row + rowStep, all[(Buckets * cap)..], cap, counts[Buckets..]);
+            for (int c = 0; c < Buckets; c++)
+            {
+                Span<int> ea = all.Slice(c * cap, cap), eb = all.Slice((Buckets + c) * cap, cap);
+                int na = counts[c], nb = counts[Buckets + c];
+                if (!Vector128.IsHardwareAccelerated)
+                {
+                    // The scalar filter takes the edges in order within each bucket; order across buckets does not
+                    // matter either (no edge reads or writes another's samples).
+                    Sequential(ea, na, vertical: true);
+                    Sequential(eb, nb, vertical: true);
+                    continue;
+                }
+                int both = Math.Min(na, nb);
+                for (int i = 0; i < both; i++)
+                    Pair(true, ea, i, eb, i);
+                for (int i = both; i < na; i++)
+                    Pair(true, ea, i, ea, i);
+                for (int i = both; i < nb; i++)
+                    Pair(true, eb, i, eb, i);
+            }
+            System.Buffers.ArrayPool<int>.Shared.Return(rent);
+        }
+
+        private void Pair(bool vertical, Span<int> a, int i, Span<int> b, int j)
+        {
+            int pa = a[i * EdgeInts + 1], pb = b[j * EdgeInts + 1];
+            FilterPairVector(_buf, _stride, _bitDepth, _plane, vertical,
+                a[i * EdgeInts], pa & 0xFFFFFF, pa >> 24, b[j * EdgeInts], pb & 0xFFFFFF, pb >> 24);
+        }
+
+        private void Sequential(Span<int> e, int n, bool vertical)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                int pos = e[i * EdgeInts], packed = e[i * EdgeInts + 1];
+                int lim = packed & 0xFFFFFF;
+                FilterEdgeScalar(_buf, _stride, _bitDepth, _plane, pos % _stride, pos / _stride,
+                    lim & 0xFF, (lim >> 8) & 0xFF, lim >> 16, vertical ? 1 : 0, vertical ? 0 : 1, packed >> 24);
+            }
+        }
+
+        /// <summary>
+        /// The vertical edges of one MI row to filter, in order, into the buckets of <paramref name="edges"/> (bucket c
+        /// at c * <paramref name="cap"/>), counted in <paramref name="counts"/>.
+        /// </summary>
+        private void CollectVertical(int row, Span<int> edges, int cap, Span<int> counts)
         {
             int y = row * 4;
-            if (y >= _fh.FrameHeight) return;
+            if (row >= _miRows || y >= _fh.FrameHeight) return;
 
             int adjRow = row | SubY;
             int yP = y >> SubY;
@@ -206,8 +280,10 @@ internal static partial class Av1LoopFilter
                 if (lvl == 0)
                     continue;
 
-                int lim = _levels.Limits[lvl];
-                FilterEdge(_buf, _stride, _bitDepth, _plane, xP, yP, lim & 0xFF, (lim >> 8) & 0xFF, lim >> 16, 1, 0, filterSize);
+                int c = Bucket(filterSize);
+                int at = c * cap + counts[c]++ * EdgeInts;
+                edges[at] = yP * _stride + xP;
+                edges[at + 1] = _levels.Limits[lvl] | filterSize << 24;
             }
         }
 
@@ -228,6 +304,12 @@ internal static partial class Av1LoopFilter
             // Row (in MI units) of each column's next transform edge.
             Span<int> nextRow = stackalloc int[BandUnits];
             nextRow[..units].Clear();
+            // The edges of one row, in different columns: none touches another's samples, so they go in pairs of the
+            // same filter length (bucket c at c * BandUnits * EdgeInts).
+            const int bucketCap = BandUnits * EdgeInts;
+            Span<int> edges = stackalloc int[Buckets * bucketCap];
+            Span<int> counts = stackalloc int[Buckets];
+            bool vector = Vector128.IsHardwareAccelerated;
             int frameH = _fh.FrameHeight;
             byte[] lfTx = _lfTx;
             int lfCols = _lfCols;
@@ -241,6 +323,7 @@ internal static partial class Av1LoopFilter
                 int txRow = adjRow >> SubY;
                 int yP = y >> SubY;
                 int miBase = adjRow * _miCols;
+                counts.Clear();
 
                 for (int u = 0; u < units; u++)
                 {
@@ -267,8 +350,23 @@ internal static partial class Av1LoopFilter
                     if (lvl == 0)
                         continue;
 
-                    int lim = _levels.Limits[lvl];
-                    FilterEdge(_buf, _stride, _bitDepth, _plane, col * 4 >> SubX, yP, lim & 0xFF, (lim >> 8) & 0xFF, lim >> 16, 0, 1, filterSize);
+                    int c = Bucket(filterSize);
+                    int at = c * bucketCap + counts[c]++ * EdgeInts;
+                    edges[at] = yP * _stride + (col * 4 >> SubX);
+                    edges[at + 1] = _levels.Limits[lvl] | filterSize << 24;
+                }
+
+                for (int c = 0; c < Buckets; c++)
+                {
+                    Span<int> e = edges.Slice(c * bucketCap, bucketCap);
+                    int n = counts[c];
+                    if (!vector)
+                    {
+                        Sequential(e, n, vertical: false);
+                        continue;
+                    }
+                    for (int i = 0; i < n; i += 2)
+                        Pair(false, e, i, e, Math.Min(i + 1, n - 1));
                 }
             }
         }

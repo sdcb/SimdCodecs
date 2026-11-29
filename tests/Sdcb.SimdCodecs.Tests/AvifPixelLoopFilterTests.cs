@@ -99,5 +99,81 @@ public sealed class AvifPixelLoopFilterTests
         }
     }
 
+    public static TheoryData<int, int> PairCases()
+    {
+        var data = new TheoryData<int, int>();
+        foreach (int depth in new[] { 8, 10, 12 })
+        {
+            data.Add(depth, 0);
+            data.Add(depth, 1);
+        }
+        return data;
+    }
+
+    /// <summary>
+    /// Two edge segments through the pair kernel, each with its own limits and filter size (vertical edges four or more
+    /// rows apart, horizontal edges in disjoint columns, adjacent ones included), equal the scalar twin run on each in
+    /// turn, on ushort planes at every bit depth and on byte planes at 8 bits.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(PairCases))]
+    public void DeblockPair_VectorEqualsScalar(int bitDepth, int plane)
+    {
+        if (!Vector128.IsHardwareAccelerated)
+            return;
+        var rng = new Random(9000 + bitDepth * 10 + plane);
+        const int stride = 64, size = stride * 64;
+        int maxSample = (1 << bitDepth) - 1;
+        int[] sizes = plane == 0 ? [4, 8, 16] : [4, 8];
+        for (int trial = 0; trial < 1500; trial++)
+        {
+            var buf = new ushort[size];
+            int baseV = rng.Next(maxSample + 1);
+            int noise = trial % 4 == 0 ? maxSample : 1 << Math.Max(0, bitDepth - 8 + rng.Next(3));
+            int slope = rng.Next(-3, 4);
+            for (int i = 0; i < size; i++)
+                buf[i] = (ushort)Math.Clamp(baseV + slope * (i % stride) + rng.Next(-noise, noise + 1), 0, maxSample);
+            bool vertical = rng.Next(2) == 0;
+            int fsA = sizes[rng.Next(sizes.Length)], fsB = sizes[rng.Next(sizes.Length)];
+            int limA = RandomLimits(rng), limB = RandomLimits(rng);
+            int xA = 16 + rng.Next(8), yA = 16 + rng.Next(8), xB, yB;
+            if (vertical)
+            {
+                xB = 16 + rng.Next(24);
+                yB = yA + 4 + rng.Next(16);
+            }
+            else
+            {
+                xB = rng.Next(3) == 0 ? xA + 4 : xA + 4 + rng.Next(24);
+                yB = rng.Next(2) == 0 ? yA : 16 + rng.Next(24);
+            }
+            int dx = vertical ? 1 : 0, dy = vertical ? 0 : 1;
+            string what = $"{bitDepth}-bit plane={plane} vertical={vertical} A=({xA},{yA},{fsA}) B=({xB},{yB},{fsB}) trial={trial}";
+
+            var expected = (ushort[])buf.Clone();
+            Av1LoopFilter.FilterEdgeScalar(expected, stride, bitDepth, plane, xA, yA, limA & 0xFF, (limA >> 8) & 0xFF, limA >> 16, dx, dy, fsA);
+            Av1LoopFilter.FilterEdgeScalar(expected, stride, bitDepth, plane, xB, yB, limB & 0xFF, (limB >> 8) & 0xFF, limB >> 16, dx, dy, fsB);
+            var actual = (ushort[])buf.Clone();
+            Av1LoopFilter.FilterPairVector(actual, stride, bitDepth, plane, vertical, yA * stride + xA, limA, fsA, yB * stride + xB, limB, fsB);
+            actual.ShouldBe(expected, what);
+
+            if (bitDepth == 8)
+            {
+                byte[] narrow = Array.ConvertAll(buf, v => (byte)v);
+                Av1LoopFilter.FilterPairVector(narrow, stride, bitDepth, plane, vertical, yA * stride + xA, limA, fsA, yB * stride + xB, limB, fsB);
+                Widen(narrow).ShouldBe(expected, "byte " + what);
+            }
+        }
+    }
+
+    private static int RandomLimits(Random rng)
+    {
+        int lvl = rng.Next(1, 64);
+        int sharp = rng.Next(8);
+        int shift = sharp > 4 ? 2 : sharp > 0 ? 1 : 0;
+        int limit = sharp > 0 ? Math.Clamp(lvl >> shift, 1, 9 - sharp) : Math.Max(1, lvl >> shift);
+        return limit | (2 * (lvl + 2) + limit) << 8 | (lvl >> 4) << 16;
+    }
+
     private static ushort[] Widen(byte[] b) => Array.ConvertAll(b, v => (ushort)v);
 }
