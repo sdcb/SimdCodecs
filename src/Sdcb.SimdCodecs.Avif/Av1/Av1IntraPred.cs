@@ -16,8 +16,8 @@ internal static partial class Av1IntraPred
     /// Intra prediction into <paramref name="planeBuf"/> at (<paramref name="x"/>, <paramref name="y"/>) (§7.11.2).
     /// </summary>
     [System.Runtime.CompilerServices.SkipLocalsInit] // every stackalloc element read is written first (audited)
-    internal static void PredictIntra(
-        ushort[] planeBuf,
+    internal static void PredictIntra<T>(
+        T[] planeBuf,
         int stride,
         int bitDepth,
         bool enableIntraEdgeFilter,
@@ -37,6 +37,7 @@ internal static partial class Av1IntraPred
         int log2H,
         int maxX,
         int maxY)
+        where T : unmanaged
     {
         int w = 1 << log2W;
         int h = 1 << log2H;
@@ -49,7 +50,7 @@ internal static partial class Av1IntraPred
         int wh = w + h;
         if (!haveAbove && haveLeft)
         {
-            int fill = planeBuf[y * stride + (x - 1)];
+            int fill = Px.Get(planeBuf[y * stride + (x - 1)]);
             aboveBuf.Slice(Off, wh).Fill(fill);
         }
         else if (!haveAbove && !haveLeft)
@@ -70,15 +71,15 @@ internal static partial class Av1IntraPred
                 i = direct;
             }
             for (; i < direct; i++)
-                aboveBuf[Off + i] = planeBuf[rowOff + x + i];
-            int last = planeBuf[rowOff + aboveLimit];
+                aboveBuf[Off + i] = Px.Get(planeBuf[rowOff + x + i]);
+            int last = Px.Get(planeBuf[rowOff + aboveLimit]);
             for (; i < wh; i++)
                 aboveBuf[Off + i] = last;
         }
 
         if (!haveLeft && haveAbove)
         {
-            int fill = planeBuf[(y - 1) * stride + x];
+            int fill = Px.Get(planeBuf[(y - 1) * stride + x]);
             leftBuf.Slice(Off, wh).Fill(fill);
         }
         else if (!haveLeft && !haveAbove)
@@ -93,19 +94,19 @@ internal static partial class Av1IntraPred
             int col = y * stride + (x - 1);
             int i = 0;
             for (; i < direct; i++)
-                leftBuf[Off + i] = planeBuf[col + i * stride];
-            int last = planeBuf[leftLimit * stride + (x - 1)];
+                leftBuf[Off + i] = Px.Get(planeBuf[col + i * stride]);
+            int last = Px.Get(planeBuf[leftLimit * stride + (x - 1)]);
             for (; i < wh; i++)
                 leftBuf[Off + i] = last;
         }
 
         int corner;
         if (haveAbove && haveLeft)
-            corner = planeBuf[(y - 1) * stride + (x - 1)];
+            corner = Px.Get(planeBuf[(y - 1) * stride + (x - 1)]);
         else if (haveAbove)
-            corner = planeBuf[(y - 1) * stride + x];
+            corner = Px.Get(planeBuf[(y - 1) * stride + x]);
         else if (haveLeft)
-            corner = planeBuf[y * stride + (x - 1)];
+            corner = Px.Get(planeBuf[y * stride + (x - 1)]);
         else
             corner = 1 << (bitDepth - 1);
 
@@ -143,7 +144,8 @@ internal static partial class Av1IntraPred
         PredictPaeth(planeBuf, stride, x, y, w, h, aboveBuf, leftBuf, Off);
     }
 
-    private static void PredictPaeth(ushort[] dst, int stride, int x, int y, int w, int h, Span<int> above, Span<int> left, int off)
+    private static void PredictPaeth<T>(T[] dst, int stride, int x, int y, int w, int h, Span<int> above, Span<int> left, int off)
+        where T : unmanaged
     {
         if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated && w >= 4)
         {
@@ -153,7 +155,8 @@ internal static partial class Av1IntraPred
         PredictPaethScalar(dst, stride, x, y, w, h, above, left, off);
     }
 
-    internal static void PredictPaethScalar(ushort[] dst, int stride, int x, int y, int w, int h, Span<int> above, Span<int> left, int off)
+    internal static void PredictPaethScalar<T>(T[] dst, int stride, int x, int y, int w, int h, Span<int> above, Span<int> left, int off)
+        where T : unmanaged
     {
         int tl = above[off - 1];
         for (int i = 0; i < h; i++)
@@ -167,15 +170,16 @@ internal static partial class Av1IntraPred
                 int pLeft = Math.Abs(baseVal - l);
                 int pTop = Math.Abs(baseVal - a);
                 int pTopLeft = Math.Abs(baseVal - tl);
-                dst[rowOff + j] = (ushort)(pLeft <= pTop && pLeft <= pTopLeft ? l : pTop <= pTopLeft ? a : tl);
+                dst[rowOff + j] = Px.Make<T>(pLeft <= pTop && pLeft <= pTopLeft ? l : pTop <= pTopLeft ? a : tl);
             }
         }
     }
 
-    private static void PredictDc(
-        ushort[] dst, int stride, int bitDepth, int x, int y,
+    private static void PredictDc<T>(
+        T[] dst, int stride, int bitDepth, int x, int y,
         bool haveLeft, bool haveAbove, int log2W, int log2H, int w, int h,
         Span<int> above, Span<int> left, int off)
+        where T : unmanaged
     {
         int avg;
         if (haveLeft && haveAbove)
@@ -203,7 +207,7 @@ internal static partial class Av1IntraPred
             avg = 1 << (bitDepth - 1);
         }
 
-        ushort val = (ushort)avg;
+        T val = Px.Make<T>(avg);
         for (int i = 0; i < h; i++)
             dst.AsSpan((y + i) * stride + x, w).Fill(val);
     }
@@ -217,9 +221,10 @@ internal static partial class Av1IntraPred
         _ => Av1Tables.SmWeights64,
     };
 
-    private static void PredictSmooth(
-        ushort[] dst, int stride, int x, int y, int mode, int log2W, int log2H, int w, int h,
+    private static void PredictSmooth<T>(
+        T[] dst, int stride, int x, int y, int mode, int log2W, int log2H, int w, int h,
         Span<int> above, Span<int> left, int off)
+        where T : unmanaged
     {
         if (mode == Av1Constants.SmoothPred)
         {
@@ -237,7 +242,7 @@ internal static partial class Av1IntraPred
                 {
                     int wxj = wx[j];
                     int s = wyi * above[off + j] + wyiInv * leftBottom + wxj * li + (256 - wxj) * aboveRight;
-                    dst[rowOff + j] = (ushort)Av1Constants.Round2(s, 9);
+                    dst[rowOff + j] = Px.Make<T>(Av1Constants.Round2(s, 9));
                 }
             }
         }
@@ -251,7 +256,7 @@ internal static partial class Av1IntraPred
                 int wyi = wy[i];
                 int wyiInv = 256 - wyi;
                 for (int j = 0; j < w; j++)
-                    dst[rowOff + j] = (ushort)Av1Constants.Round2(wyi * above[off + j] + wyiInv * leftBottom, 8);
+                    dst[rowOff + j] = Px.Make<T>(Av1Constants.Round2(wyi * above[off + j] + wyiInv * leftBottom, 8));
             }
         }
         else // SMOOTH_H_PRED
@@ -265,15 +270,16 @@ internal static partial class Av1IntraPred
                 for (int j = 0; j < w; j++)
                 {
                     int wxj = wx[j];
-                    dst[rowOff + j] = (ushort)Av1Constants.Round2(wxj * li + (256 - wxj) * aboveRight, 8);
+                    dst[rowOff + j] = Px.Make<T>(Av1Constants.Round2(wxj * li + (256 - wxj) * aboveRight, 8));
                 }
             }
         }
     }
 
-    private static void PredictFilterIntra(
-        ushort[] dst, int stride, int bitDepth, int x, int y, int w, int h,
+    private static void PredictFilterIntra<T>(
+        T[] dst, int stride, int bitDepth, int x, int y, int w, int h,
         int filterIntraMode, Span<int> above, Span<int> left, int off)
+        where T : unmanaged
     {
         Span<int> p = stackalloc int[7];
         int modeBase = filterIntraMode * 56; // 8 * 7
@@ -293,14 +299,14 @@ internal static partial class Av1IntraPred
                     else if (j4 == 0 && i == 0)
                         p[i] = left[off + py - 1];
                     else
-                        p[i] = dst[(y + py - 1) * stride + (x + px + i - 1)];
+                        p[i] = Px.Get(dst[(y + py - 1) * stride + (x + px + i - 1)]);
                 }
                 for (int i = 5; i < 7; i++)
                 {
                     if (j4 == 0)
                         p[i] = left[off + py + i - 5];
                     else
-                        p[i] = dst[(y + py + i - 5) * stride + (x + px - 1)];
+                        p[i] = Px.Get(dst[(y + py + i - 5) * stride + (x + px - 1)]);
                 }
 
                 for (int i1 = 0; i1 < 2; i1++)
@@ -312,17 +318,18 @@ internal static partial class Av1IntraPred
                         int pr = 0;
                         for (int k = 0; k < 7; k++)
                             pr += Av1Tables.IntraFilterTaps[tapOff + k] * p[k];
-                        dst[rowOff + j1] = (ushort)Av1Constants.Clip1(Av1Constants.Round2Signed(pr, 4), bitDepth);
+                        dst[rowOff + j1] = Px.Make<T>(Av1Constants.Clip1(Av1Constants.Round2Signed(pr, 4), bitDepth));
                     }
                 }
             }
         }
     }
 
-    private static void PredictDirectional(
-        ushort[] dst, int stride, int bitDepth, bool enableIntraEdgeFilter,
+    private static void PredictDirectional<T>(
+        T[] dst, int stride, int bitDepth, bool enableIntraEdgeFilter,
         int x, int y, bool haveLeft, bool haveAbove, int mode, int angleDelta, bool isSmoothFilterType,
         int w, int h, int maxX, int maxY, Span<int> above, Span<int> left, int off)
+        where T : unmanaged
     {
         int pAngle = Av1Constants.ModeToAngle[mode] + angleDelta * 3;
         int upsampleAbove = 0;
@@ -374,7 +381,7 @@ internal static partial class Av1IntraPred
             {
                 int rowOff = (y + i) * stride + x;
                 for (int j = 0; j < w; j++)
-                    dst[rowOff + j] = (ushort)above[off + j];
+                    dst[rowOff + j] = Px.Make<T>(above[off + j]);
             }
             return;
         }
@@ -382,7 +389,7 @@ internal static partial class Av1IntraPred
         if (pAngle == 180)
         {
             for (int i = 0; i < h; i++)
-                dst.AsSpan((y + i) * stride + x, w).Fill((ushort)left[off + i]);
+                dst.AsSpan((y + i) * stride + x, w).Fill(Px.Make<T>(left[off + i]));
             return;
         }
 
@@ -405,7 +412,7 @@ internal static partial class Av1IntraPred
                 for (int j = 0; j < w; j++)
                 {
                     int b = base0 + (j << upsampleAbove);
-                    dst[rowOff + j] = (ushort)(b < maxBaseX
+                    dst[rowOff + j] = Px.Make<T>(b < maxBaseX
                         ? Av1Constants.Round2(above[off + b] * (32 - shift) + above[off + b + 1] * shift, 5)
                         : above[off + maxBaseX]);
                 }
@@ -424,14 +431,14 @@ internal static partial class Av1IntraPred
                     if (b >= minBase)
                     {
                         int shift = ((idx << upsampleAbove) >> 1) & 0x1F;
-                        dst[rowOff + j] = (ushort)Av1Constants.Round2(above[off + b] * (32 - shift) + above[off + b + 1] * shift, 5);
+                        dst[rowOff + j] = Px.Make<T>(Av1Constants.Round2(above[off + b] * (32 - shift) + above[off + b + 1] * shift, 5));
                     }
                     else
                     {
                         int idxY = (i << 6) - (j + 1) * dy;
                         int bY = idxY >> (6 - upsampleLeft);
                         int shiftY = ((idxY << upsampleLeft) >> 1) & 0x1F;
-                        dst[rowOff + j] = (ushort)Av1Constants.Round2(left[off + bY] * (32 - shiftY) + left[off + bY + 1] * shiftY, 5);
+                        dst[rowOff + j] = Px.Make<T>(Av1Constants.Round2(left[off + bY] * (32 - shiftY) + left[off + bY + 1] * shiftY, 5));
                     }
                 }
             }
@@ -446,7 +453,7 @@ internal static partial class Av1IntraPred
                     int idx = (j + 1) * dy;
                     int b = (idx >> (6 - upsampleLeft)) + (i << upsampleLeft);
                     int shift = ((idx << upsampleLeft) >> 1) & 0x1F;
-                    dst[rowOff + j] = (ushort)Av1Constants.Round2(left[off + b] * (32 - shift) + left[off + b + 1] * shift, 5);
+                    dst[rowOff + j] = Px.Make<T>(Av1Constants.Round2(left[off + b] * (32 - shift) + left[off + b + 1] * shift, 5));
                 }
             }
         }
@@ -553,9 +560,10 @@ internal static partial class Av1IntraPred
     }
 
     /// <summary>Palette prediction (§7.11.4).</summary>
-    internal static void PredictPalette(
-        ushort[] dst, int stride, int startX, int startY, int txRelX4, int txRelY4,
+    internal static void PredictPalette<T>(
+        T[] dst, int stride, int startX, int startY, int txRelX4, int txRelY4,
         int txSz, ReadOnlySpan<int> palette, byte[] colorMap, int mapStride)
+        where T : unmanaged
     {
         int w = Av1Constants.TxWidth[txSz];
         int h = Av1Constants.TxHeight[txSz];
@@ -566,17 +574,18 @@ internal static partial class Av1IntraPred
             int dstRow = (startY + i) * stride + startX;
             int mapRow = (baseY + i) * mapStride + baseX;
             for (int j = 0; j < w; j++)
-                dst[dstRow + j] = (ushort)palette[colorMap[mapRow + j]];
+                dst[dstRow + j] = Px.Make<T>(palette[colorMap[mapRow + j]]);
         }
     }
 
     /// <summary>Chroma from Luma prediction (§7.11.5).</summary>
-    internal static void PredictChromaFromLuma(
-        ushort[] yBuf, int yStride,
-        ushort[] cBuf, int cStride,
+    internal static void PredictChromaFromLuma<T>(
+        T[] yBuf, int yStride,
+        T[] cBuf, int cStride,
         int bitDepth, int subX, int subY,
         int startX, int startY, int txSz, int alpha,
         int maxLumaW, int maxLumaH)
+        where T : unmanaged
     {
         if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
         {
@@ -586,12 +595,13 @@ internal static partial class Av1IntraPred
         PredictChromaFromLumaScalar(yBuf, yStride, cBuf, cStride, bitDepth, subX, subY, startX, startY, txSz, alpha, maxLumaW, maxLumaH);
     }
 
-    internal static void PredictChromaFromLumaScalar(
-        ushort[] yBuf, int yStride,
-        ushort[] cBuf, int cStride,
+    internal static void PredictChromaFromLumaScalar<T>(
+        T[] yBuf, int yStride,
+        T[] cBuf, int cStride,
         int bitDepth, int subX, int subY,
         int startX, int startY, int txSz, int alpha,
         int maxLumaW, int maxLumaH)
+        where T : unmanaged
     {
         int w = Av1Constants.TxWidth[txSz];
         int h = Av1Constants.TxHeight[txSz];
@@ -611,7 +621,7 @@ internal static partial class Av1IntraPred
                 int t = 0;
                 for (int dy = 0; dy <= subY; dy++)
                     for (int dx = 0; dx <= subX; dx++)
-                        t += yBuf[(lumaY + dy) * yStride + (lumaX + dx)];
+                        t += Px.Get(yBuf[(lumaY + dy) * yStride + (lumaX + dx)]);
                 int v = t << shift;
                 l[i * w + j] = v;
                 lumaAvg += v;
@@ -626,9 +636,9 @@ internal static partial class Av1IntraPred
             int lRow = i * w;
             for (int j = 0; j < w; j++)
             {
-                int dc = cBuf[cRow + j];
+                int dc = Px.Get(cBuf[cRow + j]);
                 int scaledLuma = Av1Constants.Round2Signed(alpha * (l[lRow + j] - lumaAvg), 6);
-                cBuf[cRow + j] = (ushort)Av1Constants.Clip1(dc + scaledLuma, bitDepth);
+                cBuf[cRow + j] = Px.Make<T>(Av1Constants.Clip1(dc + scaledLuma, bitDepth));
             }
         }
     }
