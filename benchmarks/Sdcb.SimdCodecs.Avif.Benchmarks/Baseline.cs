@@ -65,6 +65,15 @@ internal static unsafe class Baseline
 
     private static IntPtr Load() => DecoderMethod("TryDecodeInto", 6);
 
+    /// <summary>Sets the baseline's <c>AvifDiagnostics.Ablation</c> (the same flag values as ours).</summary>
+    internal static void SetAblation(AvifAblation flags)
+    {
+        var field = Avif.Value.GetType("Sdcb.SimdCodecs.Avif.AvifDiagnostics")?
+            .GetField("Ablation", BindingFlags.NonPublic | BindingFlags.Static)
+            ?? throw new InvalidOperationException("The baseline has no AvifDiagnostics.Ablation.");
+        field.SetValue(null, Enum.ToObject(field.FieldType, (int)flags));
+    }
+
     private static IntPtr DecoderMethod(string name, int parameters)
     {
         var method = Avif.Value.GetType("Sdcb.SimdCodecs.Avif.AvifImageDecoder")?

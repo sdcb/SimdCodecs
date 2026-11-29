@@ -224,8 +224,15 @@ internal static class BenchRunner
     /// repetitions alternate A, B so drift hits both alike. With <paramref name="anim"/>, each rep decodes every frame
     /// of an animated fixture through the public frame reader, and every frame must match.
     /// </summary>
-    internal static int Ab(string[] fixtures, int reps, bool multiCore, bool anim = false)
+    internal static int Ab(string[] fixtures, int reps, bool multiCore, bool anim = false, string? stage = null)
     {
+        AvifAblation stageFlags = AvifAblation.None;
+        if (stage is not null)
+        {
+            stageFlags = AblationCases.FirstOrDefault(c => c.Name == stage).Flags;
+            if (stageFlags == AvifAblation.None)
+                throw new ArgumentException($"--stage takes one of: {string.Join(", ", AblationCases.Skip(1).Select(c => c.Name))}");
+        }
         var process = Process.GetCurrentProcess();
         nint prevAffinity = 0;
         ThreadPool.GetMinThreads(out int minW, out int minIo);
@@ -244,7 +251,9 @@ internal static class BenchRunner
         Console.WriteLine(MachineHeader());
         Console.WriteLine($"A = baseline {Baseline.Description}; B = working tree");
         Console.WriteLine($"A/B ({(multiCore ? $"{Environment.ProcessorCount}T" : "1T CPU 2")}; median of {reps} alternating reps, ms):");
-        Console.WriteLine($"{"fixture",-44} {"A ms",9} {"B ms",9} {"B/A",7}");
+        Console.WriteLine(stage is null
+            ? $"{"fixture",-44} {"A ms",9} {"B ms",9} {"B/A",7}"
+            : $"{"fixture",-44} {"A ms",9} {"B ms",9} {"B/A",7} {"A " + stage[1..],9} {"B " + stage[1..],9} {"B/A",7}");
         int failures = 0;
         try
         {
@@ -285,19 +294,57 @@ internal static class BenchRunner
 
                 var ta = new List<double>(reps);
                 var tb = new List<double>(reps);
+                // With a stage: per rep, each side's time without the stage too; the stage's cost is the median of the
+                // per-rep differences (drift between neighbouring runs cancels).
+                var sa = new List<double>(reps);
+                var sb = new List<double>(reps);
                 for (int i = 0; i < reps; i++)
                 {
                     var sw = Stopwatch.StartNew();
                     decodeA();
-                    ta.Add(sw.Elapsed.TotalMilliseconds);
+                    double fa = sw.Elapsed.TotalMilliseconds;
+                    ta.Add(fa);
+                    if (stage is not null)
+                    {
+                        Baseline.SetAblation(stageFlags);
+                        try
+                        {
+                            sw.Restart();
+                            decodeA();
+                            sa.Add(fa - sw.Elapsed.TotalMilliseconds);
+                        }
+                        finally { Baseline.SetAblation(AvifAblation.None); }
+                    }
                     sw.Restart();
                     decodeB();
-                    tb.Add(sw.Elapsed.TotalMilliseconds);
+                    double fb = sw.Elapsed.TotalMilliseconds;
+                    tb.Add(fb);
+                    if (stage is not null)
+                    {
+                        AvifDiagnostics.Ablation = stageFlags;
+                        try
+                        {
+                            sw.Restart();
+                            decodeB();
+                            sb.Add(fb - sw.Elapsed.TotalMilliseconds);
+                        }
+                        finally { AvifDiagnostics.Ablation = AvifAblation.None; }
+                    }
                 }
                 ta.Sort();
                 tb.Sort();
                 double ma = ta[reps / 2], mb = tb[reps / 2];
-                Console.WriteLine($"{fixture,-44} {ma,9:F1} {mb,9:F1} {mb / ma,7:F3}");
+                if (stage is null)
+                {
+                    Console.WriteLine($"{fixture,-44} {ma,9:F1} {mb,9:F1} {mb / ma,7:F3}");
+                }
+                else
+                {
+                    sa.Sort();
+                    sb.Sort();
+                    double ca = sa[reps / 2], cb = sb[reps / 2];
+                    Console.WriteLine($"{fixture,-44} {ma,9:F1} {mb,9:F1} {mb / ma,7:F3} {ca,9:F1} {cb,9:F1} {cb / ca,7:F3}");
+                }
             }
         }
         finally
