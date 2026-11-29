@@ -1645,7 +1645,7 @@ internal sealed class Av1TileDecoder
                     DecodeBaseLevels(ref sym, eob, info, lvStride, lvStride + 1, 2, 2 * lvStride, quant, lv, _cdf.CoeffBase, cbBaseOff, _cdf.CoeffBr, brBaseOff, lvLength);
                 else
                     DecodeBaseLevels(ref sym, eob, info, lvStride, 2 * step, 3 * step, 4 * step, quant, lv, _cdf.CoeffBase, cbBaseOff, _cdf.CoeffBr, brBaseOff, lvLength);
-                culLevel = DecodeSignsAndGolomb(ref sym, eob, scan, plane, ptype, x4, y4, w4, h4, ref dcCategory);
+                culLevel = DecodeSignsAndGolomb(ref sym, eob, info, plane, ptype, x4, y4, w4, h4, ref dcCategory);
                 culLevel = Math.Min(63, culLevel);
             }
         }
@@ -1779,48 +1779,60 @@ internal sealed class Av1TileDecoder
     }
 
     /// <summary>The signs and Golomb remainders of the nonzero coefficients; returns the summed level (culLevel before its cap).</summary>
-    private int DecodeSignsAndGolomb(ref Av1SymbolDecoder sym, int eob, ushort[] scan, int plane, int ptype, int x4, int y4, int w4, int h4, ref int dcCategory)
+    private int DecodeSignsAndGolomb(ref Av1SymbolDecoder sym, int eob, uint[] info, int plane, int ptype, int x4, int y4, int w4, int h4, ref int dcCategory)
     {
-        var dec = sym;
         int[] quant = _quant;
+        // Range proof: eob <= info.Length (checked by the caller), and every packed position is below info.Length <=
+        // quant.Length (likewise).
+        ref uint inf = ref MemoryMarshal.GetArrayDataReference(info);
+        ref int q = ref MemoryMarshal.GetArrayDataReference(quant);
         int culLevel = 0;
-        // Signs & Golomb-Rice
-        for (int c = 0; c < eob; c++)
+
+        // The DC (scan index 0, position 0) takes its sign from a CDF and sets the DC category.
+        int dc = q;
+        if (dc != 0)
         {
-            int pos = scan[c];
-            int q = quant[pos];
-            if (q == 0) continue;
-
-            int sign = c == 0
-                ? dec.ReadBoolCdf(_cdf.DcSign.AsSpan((ptype * 3 + GetDcSignCtx(plane, x4, y4, w4, h4)) * 3, 3))
-                : dec.ReadBool();
-
-            if (q > 14)
-            {
-                int length = 0;
-                do
-                {
-                    length++;
-                    if (length > 20)
-                        throw new InvalidDataException("AV1 Golomb coefficient overflow.");
-                } while (dec.ReadBool() == 0);
-
-                int xVal = 1;
-                for (int i = length - 2; i >= 0; i--)
-                    xVal = (xVal << 1) | dec.ReadBool();
-                q = xVal + 14;
-            }
-
-            if (pos == 0)
-                dcCategory = sign != 0 ? 1 : 2;
-
-            q &= 0xFFFFF;
-            culLevel += q;
-            quant[pos] = sign != 0 ? -q : q;
+            int sign = sym.ReadBoolCdf(_cdf.DcSign.AsSpan((ptype * 3 + GetDcSignCtx(plane, x4, y4, w4, h4)) * 3, 3));
+            if (dc > 14)
+                dc = sym.ReadGolomb() + 14;
+            dcCategory = sign != 0 ? 1 : 2;
+            dc &= 0xFFFFF;
+            culLevel = dc;
+            q = (dc ^ -sign) + sign;
         }
-
-        sym = dec;
+        if (eob > 1)
+            culLevel += DecodeAcSigns(ref sym, eob, ref inf, ref q);
         return culLevel;
+    }
+
+    /// <summary>
+    /// The signs (equiprobable bits) and Golomb remainders of the nonzero coefficients at scan indices 1 .. eob - 1,
+    /// with the decoder state in locals; returns their summed levels.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int DecodeAcSigns(ref Av1SymbolDecoder d, int eob, ref uint inf, ref int q)
+    {
+        ulong dif = d._dif;
+        int range = d._symbolRange, cnt = d._cnt, bytePos = d._bytePos;
+        int sum = 0;
+        for (int c = 1; c < eob; c++)
+        {
+            ref int qp = ref Unsafe.Add(ref q, (nint)(Unsafe.Add(ref inf, (nint)c) & 1023));
+            int level = qp;
+            if (level == 0) continue;
+            int sign = Av1SymbolDecoder.Bool(ref d, ref dif, ref range, ref cnt, ref bytePos);
+            if (level > 14)
+            {
+                d._dif = dif; d._symbolRange = range; d._cnt = cnt; d._bytePos = bytePos;
+                level = d.ReadGolomb() + 14;
+                dif = d._dif; range = d._symbolRange; cnt = d._cnt; bytePos = d._bytePos;
+            }
+            level &= 0xFFFFF;
+            sum += level;
+            qp = (level ^ -sign) + sign;
+        }
+        d._dif = dif; d._symbolRange = range; d._cnt = cnt; d._bytePos = bytePos;
+        return sum;
     }
 
     private int GetAllZeroCtx(int plane, int txSz, int x4, int y4, int w4, int h4)

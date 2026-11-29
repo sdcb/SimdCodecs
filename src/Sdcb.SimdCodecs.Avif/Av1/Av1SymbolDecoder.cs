@@ -280,6 +280,59 @@ internal ref struct Av1SymbolDecoder
         return sym;
     }
 
+    /// <summary>
+    /// <see cref="ReadBool"/> on decoder state in the caller's locals (see <see cref="Symbol4"/>). Without a branch on the
+    /// bit: a coefficient sign is a coin flip, which a branch mispredicts half the time.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int Bool(ref Av1SymbolDecoder d, ref ulong dif, ref int range, ref int cnt, ref int bytePos)
+    {
+        int cur = ((range >> 8) << 7) + 4;
+        int m = ((int)(dif >> 48) - cur) >> 31; // -1 when val < cur: bit 1
+        int rest = range - cur;
+        int rng = rest ^ ((rest ^ cur) & m);
+        ulong df = dif - ((ulong)(uint)(cur & ~m) << 48);
+        int bits = BitOperations.LeadingZeroCount((uint)rng) - 16;
+        range = rng << bits;
+        dif = df << bits;
+        int ct = cnt - bits;
+        if (ct < 16)
+        {
+            ReadOnlySpan<byte> data = d._data;
+            if (bytePos <= data.Length - 4)
+            {
+                uint w = ~BinaryPrimitives.ReadUInt32BigEndian(data.Slice(bytePos));
+                dif |= (ulong)w << (16 - ct);
+                ct += 32;
+                bytePos += 4;
+            }
+            else
+            {
+                (dif, ct, bytePos) = RefillTail(data, dif, ct, bytePos);
+            }
+        }
+        cnt = ct;
+        return -m;
+    }
+
+    /// <summary>The Golomb-coded remainder of a coefficient level (§5.11.39 read_golomb).</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal int ReadGolomb()
+    {
+        int length = 0;
+        do
+        {
+            length++;
+            if (length > 20)
+                throw new InvalidDataException("AV1 Golomb coefficient overflow.");
+        } while (ReadBool() == 0);
+
+        int x = 1;
+        for (int i = length - 2; i >= 0; i--)
+            x = (x << 1) | ReadBool();
+        return x;
+    }
+
     /// <summary>Decodes one symbol using CDF of length N + 1 and updates the CDF (§8.2.6).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int ReadSymbol(scoped Span<ushort> cdf)
