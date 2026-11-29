@@ -25,6 +25,8 @@ internal sealed partial class Av1InterPredict
     private int[] _obmcPred = RentCleared(128 * 128);
     // Intermediate height for scaled refs up to 2x scale: ((127 * 2048 + 1023) >> 10) + 8 = 263 -> 288
     private int[] _interBuf = RentCleared(288 * 128);
+    // A block's clamped source rectangle (rows h + 7, columns w + 8) when its taps reach past the frame.
+    private ushort[] _edgeBuf = ArrayPool<ushort>.Shared.Rent(135 * 136);
     private readonly int[] _warpInter = new int[15 * 8];
     private readonly byte[] _mask = new byte[128 * 128];
     private int _maskW;
@@ -63,6 +65,9 @@ internal sealed partial class Av1InterPredict
                 ArrayPool<int>.Shared.Return(a);
         }
         _pred0 = _pred1 = _obmcPred = _interBuf = [];
+        if (_edgeBuf.Length > 0)
+            ArrayPool<ushort>.Shared.Return(_edgeBuf);
+        _edgeBuf = [];
     }
 
     internal bool IsScaled(int refFrame)
@@ -451,80 +456,24 @@ internal sealed partial class Av1InterPredict
                 return;
             }
 
-            if (phaseX == 0 && xInt >= 0 && xInt + w - 1 <= lastX)
+            if (w >= 4 && Vector128.IsHardwareAccelerated)
             {
-                int vFilter0 = _st.InterpFilters[candIdx * 2];
-                if (h <= 4)
+                // The vector kernels read columns [xInt - 3, xInt + w + 3] (only [xInt, xInt + w) without a horizontal
+                // phase) of rows clamped to [0, lastY]. A block whose columns reach past the frame reads instead from a
+                // copy of its source rectangle with the columns (and rows) clamped as §7.11.3.4 clamps every tap, so
+                // every block takes the same kernels and gets the samples the per-tap clamps would give.
+                bool interior = phaseX == 0 ? xInt >= 0 && xInt + w - 1 <= lastX : xInt - 3 >= 0 && xInt + w + 3 <= lastX;
+                if (interior)
                 {
-                    if (vFilter0 is Av1Constants.EightTap or Av1Constants.EightTapSharp) vFilter0 = 4;
-                    else if (vFilter0 == Av1Constants.EightTapSmooth) vFilter0 = 5;
+                    PredictUnscaled(refBuf, refStride, lastY, xInt, yInt, phaseX, phaseY, w, h, candIdx, interRound0, interRound1, pred);
                 }
-                int fOffV = vFilter0 * 128 + (phaseY << 3);
-                int netShift = interRound1 - (7 - interRound0);
-                if (Avx2.IsSupported && w >= 8)
+                else
                 {
-                    Av1InterPredictSimd.ConvolveVertOnlyInteriorV256(refBuf, refStride, lastY, xInt, yInt, w, h, SubpelFilters, fOffV, netShift, pred);
-                    return;
+                    int edgeStride = w + 8;
+                    BuildEdgeBlock(refBuf, refStride, lastX, lastY, xInt - 3, yInt - 3, edgeStride, h + 7);
+                    PredictUnscaled(_edgeBuf, edgeStride, h + 6, 3, 3, phaseX, phaseY, w, h, candIdx, interRound0, interRound1, pred);
                 }
-                if (Vector128.IsHardwareAccelerated && w >= 4)
-                {
-                    Av1InterPredictSimd.ConvolveVertOnlyInteriorV128(refBuf, refStride, lastY, xInt, yInt, w, h, SubpelFilters, fOffV, netShift, pred);
-                    return;
-                }
-            }
-
-            if (phaseY == 0 && xInt - 3 >= 0 && xInt + w + 3 <= lastX)
-            {
-                int hFilter0 = _st.InterpFilters[candIdx * 2 + 1];
-                if (w <= 4)
-                {
-                    if (hFilter0 is Av1Constants.EightTap or Av1Constants.EightTapSharp) hFilter0 = 4;
-                    else if (hFilter0 == Av1Constants.EightTapSmooth) hFilter0 = 5;
-                }
-                int fOffH = hFilter0 * 128 + (phaseX << 3);
-                int postShift = interRound1 - 7; // 4 (8/10-bit single), 2 (12-bit single), or 0 (compound)
-                if (Avx2.IsSupported && w >= 8)
-                {
-                    Av1InterPredictSimd.ConvolveHorizInteriorV256(refBuf, refStride, lastY, xInt, yInt, h, w, SubpelFilters, fOffH, interRound0, postShift, pred);
-                    return;
-                }
-                if (Vector128.IsHardwareAccelerated && w >= 4)
-                {
-                    Av1InterPredictSimd.ConvolveHorizInteriorV128(refBuf, refStride, lastY, xInt, yInt, h, w, SubpelFilters, fOffH, interRound0, postShift, pred);
-                    return;
-                }
-            }
-
-            if (phaseX != 0 && phaseY != 0 && xInt - 3 >= 0 && xInt + w + 3 <= lastX)
-            {
-                int hFilter0 = _st.InterpFilters[candIdx * 2 + 1];
-                if (w <= 4)
-                {
-                    if (hFilter0 is Av1Constants.EightTap or Av1Constants.EightTapSharp) hFilter0 = 4;
-                    else if (hFilter0 == Av1Constants.EightTapSmooth) hFilter0 = 5;
-                }
-                int vFilter0 = _st.InterpFilters[candIdx * 2];
-                if (h <= 4)
-                {
-                    if (vFilter0 is Av1Constants.EightTap or Av1Constants.EightTapSharp) vFilter0 = 4;
-                    else if (vFilter0 == Av1Constants.EightTapSmooth) vFilter0 = 5;
-                }
-                int fOffH = hFilter0 * 128 + (phaseX << 3);
-                int fOffV = vFilter0 * 128 + (phaseY << 3);
-                int interH = h + 7;
-
-                if (Avx2.IsSupported && w >= 8)
-                {
-                    Av1InterPredictSimd.ConvolveHorizInteriorV256(refBuf, refStride, lastY, xInt, yInt - 3, interH, w, SubpelFilters, fOffH, interRound0, 0, _interBuf);
-                    Av1InterPredictSimd.ConvolveVertIntV256(_interBuf, w, h, SubpelFilters, fOffV, interRound1, pred);
-                    return;
-                }
-                if (Vector128.IsHardwareAccelerated && w >= 4)
-                {
-                    Av1InterPredictSimd.ConvolveHorizInteriorV128(refBuf, refStride, lastY, xInt, yInt - 3, interH, w, SubpelFilters, fOffH, interRound0, 0, _interBuf);
-                    Av1InterPredictSimd.ConvolveVertIntV128(_interBuf, w, h, SubpelFilters, fOffV, interRound1, pred);
-                    return;
-                }
+                return;
             }
         }
 
@@ -581,6 +530,81 @@ internal sealed partial class Av1InterPredict
                     s += SubpelFilters[phaseOff + t] * _interBuf[(pInt + t) * w + c];
                 pred[dstRow + c] = Av1Constants.Round2(s, interRound1);
             }
+        }
+    }
+
+    /// <summary>
+    /// Unscaled sub-pixel prediction of a w x h block (w &gt;= 4, not both phases zero) from <paramref name="src"/>, whose
+    /// columns [xInt - 3, xInt + w + 3] exist and whose rows are clamped to [0, lastY].
+    /// </summary>
+    private void PredictUnscaled(ushort[] src, int srcStride, int lastY, int xInt, int yInt, int phaseX, int phaseY,
+        int w, int h, int candIdx, int interRound0, int interRound1, int[] pred)
+    {
+        int hFilter = _st.InterpFilters[candIdx * 2 + 1];
+        if (w <= 4)
+        {
+            if (hFilter is Av1Constants.EightTap or Av1Constants.EightTapSharp) hFilter = 4;
+            else if (hFilter == Av1Constants.EightTapSmooth) hFilter = 5;
+        }
+        int vFilter = _st.InterpFilters[candIdx * 2];
+        if (h <= 4)
+        {
+            if (vFilter is Av1Constants.EightTap or Av1Constants.EightTapSharp) vFilter = 4;
+            else if (vFilter == Av1Constants.EightTapSmooth) vFilter = 5;
+        }
+        int fOffH = hFilter * 128 + (phaseX << 3);
+        int fOffV = vFilter * 128 + (phaseY << 3);
+        bool wide = Avx2.IsSupported && w >= 8;
+
+        if (phaseX == 0)
+        {
+            int netShift = interRound1 - (7 - interRound0);
+            if (wide)
+                Av1InterPredictSimd.ConvolveVertOnlyInteriorV256(src, srcStride, lastY, xInt, yInt, w, h, SubpelFilters, fOffV, netShift, pred);
+            else
+                Av1InterPredictSimd.ConvolveVertOnlyInteriorV128(src, srcStride, lastY, xInt, yInt, w, h, SubpelFilters, fOffV, netShift, pred);
+        }
+        else if (phaseY == 0)
+        {
+            int postShift = interRound1 - 7; // 4 (8/10-bit single), 2 (12-bit single), or 0 (compound)
+            if (wide)
+                Av1InterPredictSimd.ConvolveHorizInteriorV256(src, srcStride, lastY, xInt, yInt, h, w, SubpelFilters, fOffH, interRound0, postShift, pred);
+            else
+                Av1InterPredictSimd.ConvolveHorizInteriorV128(src, srcStride, lastY, xInt, yInt, h, w, SubpelFilters, fOffH, interRound0, postShift, pred);
+        }
+        else if (wide)
+        {
+            Av1InterPredictSimd.ConvolveHorizInteriorV256(src, srcStride, lastY, xInt, yInt - 3, h + 7, w, SubpelFilters, fOffH, interRound0, 0, _interBuf);
+            Av1InterPredictSimd.ConvolveVertIntV256(_interBuf, w, h, SubpelFilters, fOffV, interRound1, pred);
+        }
+        else
+        {
+            Av1InterPredictSimd.ConvolveHorizInteriorV128(src, srcStride, lastY, xInt, yInt - 3, h + 7, w, SubpelFilters, fOffH, interRound0, 0, _interBuf);
+            Av1InterPredictSimd.ConvolveVertIntV128(_interBuf, w, h, SubpelFilters, fOffV, interRound1, pred);
+        }
+    }
+
+    /// <summary>
+    /// Copies the reference rectangle with top-left (x0, y0), <paramref name="cols"/> x <paramref name="rows"/>, into
+    /// <see cref="_edgeBuf"/> (row stride <paramref name="cols"/>), every coordinate clamped to the plane as the
+    /// prediction clamps its taps.
+    /// </summary>
+    private void BuildEdgeBlock(ushort[] refBuf, int refStride, int lastX, int lastY, int x0, int y0, int cols, int rows)
+    {
+        // Columns [left, right) of the rectangle are inside [0, lastX]; the rest repeat the edge sample.
+        int left = Math.Clamp(-x0, 0, cols);
+        int right = Math.Clamp(lastX + 1 - x0, left, cols);
+        Span<ushort> dst = _edgeBuf.AsSpan(0, cols * rows);
+        for (int r = 0; r < rows; r++)
+        {
+            int srcRow = Av1Constants.Clip3(0, lastY, y0 + r) * refStride;
+            Span<ushort> d = dst.Slice(r * cols, cols);
+            if (right > left)
+                refBuf.AsSpan(srcRow + x0 + left, right - left).CopyTo(d[left..right]);
+            if (left > 0)
+                d[..left].Fill(refBuf[srcRow]);
+            if (right < cols)
+                d[right..].Fill(refBuf[srcRow + lastX]);
         }
     }
 
