@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using Sdcb.SimdCodecs.Avif.Av1;
 
 namespace Sdcb.SimdCodecs.Avif;
@@ -249,57 +250,128 @@ internal static class AvifColor
     internal static int RowToRgba8Vector<T>(ReadOnlySpan<T> y, ReadOnlySpan<T> cb, ReadOnlySpan<T> cr,
         bool monochrome, int subX, in Coefficients k, Span<byte> dst) where T : unmanaged
     {
-        var yOff = Vector128.Create(k.YOffset);
-        var cOff = Vector128.Create(k.COffset);
-        var kY = Vector128.Create(k.Y);
-        var kCrR = Vector128.Create(monochrome ? 0 : k.CrR);
-        var kCbG = Vector128.Create(monochrome ? 0 : k.CbG);
-        var kCrG = Vector128.Create(monochrome ? 0 : k.CrG);
-        var kCbB = Vector128.Create(monochrome ? 0 : k.CbB);
-        var round = Vector128.Create(32768);
-        var max = Vector128.Create(255);
-        var opaque = Vector128.Create(unchecked((int)0xFF000000));
-        var dup = Vector128.Create((ushort)0, 0, 1, 1, 2, 2, 3, 3);
-
         int width = y.Length;
+        // Every index below is checked here once: y and dst cover width pixels, cb / cr the chroma samples read.
+        int chromaLen = monochrome ? int.MaxValue : Math.Min(cb.Length, cr.Length);
+        if (dst.Length < width * 4)
+            return 0;
+        ref T yRef = ref MemoryMarshal.GetReference(y);
+        ref T cbRef = ref MemoryMarshal.GetReference(cb);
+        ref T crRef = ref MemoryMarshal.GetReference(cr);
+        ref byte dRef = ref MemoryMarshal.GetReference(dst);
+        int crR = monochrome ? 0 : k.CrR, cbG = monochrome ? 0 : k.CbG, crG = monochrome ? 0 : k.CrG, cbB = monochrome ? 0 : k.CbB;
+
         int x = 0;
-        for (; x + 8 <= width; x += 8)
+        if (Avx2.IsSupported)
         {
-            var yv = Load8(y, x);
-            Vector128<ushort> cbv, crv;
-            if (monochrome)
+            var yOff = Vector256.Create(k.YOffset);
+            var cOff = Vector256.Create(k.COffset);
+            var kY = Vector256.Create(k.Y);
+            var kCrR = Vector256.Create(crR);
+            var kCbG = Vector256.Create(cbG);
+            var kCrG = Vector256.Create(crG);
+            var kCbB = Vector256.Create(cbB);
+            var round = Vector256.Create(32768);
+            var max = Vector256.Create(255);
+            var opaque = Vector256.Create(unchecked((int)0xFF000000));
+            for (; x + 16 <= width; x += 16)
             {
-                cbv = crv = yv; // multiplied by zero coefficients
+                // Chroma of pixels x .. x + 15: 16 samples, or 8 each repeated twice.
+                int cx = x >> subX;
+                if (!monochrome && cx + (16 >> subX) > chromaLen)
+                    break; // the 128-bit loop and the scalar tail finish the row
+                var y16 = Px.Load16U16V256(ref Unsafe.Add(ref yRef, (nint)x)).AsInt16();
+                Vector256<short> cb16, cr16;
+                if (monochrome)
+                {
+                    cb16 = cr16 = y16; // multiplied by zero coefficients
+                }
+                else if (subX == 0)
+                {
+                    cb16 = Px.Load16U16V256(ref Unsafe.Add(ref cbRef, (nint)cx)).AsInt16();
+                    cr16 = Px.Load16U16V256(ref Unsafe.Add(ref crRef, (nint)cx)).AsInt16();
+                }
+                else
+                {
+                    var c8 = Px.Load8U16(ref Unsafe.Add(ref cbRef, (nint)cx));
+                    cb16 = Vector256.Create(Sse2.UnpackLow(c8, c8), Sse2.UnpackHigh(c8, c8)).AsInt16();
+                    c8 = Px.Load8U16(ref Unsafe.Add(ref crRef, (nint)cx));
+                    cr16 = Vector256.Create(Sse2.UnpackLow(c8, c8), Sse2.UnpackHigh(c8, c8)).AsInt16();
+                }
+                for (int half = 0; half < 2; half++)
+                {
+                    // Samples are below 2^12: the 16-bit lanes zero-extend to the same int32 values.
+                    var luma = Avx2.ConvertToVector256Int32((half == 0 ? y16.GetLower() : y16.GetUpper()).AsUInt16()) - yOff;
+                    var u = Avx2.ConvertToVector256Int32((half == 0 ? cb16.GetLower() : cb16.GetUpper()).AsUInt16()) - cOff;
+                    var v = Avx2.ConvertToVector256Int32((half == 0 ? cr16.GetLower() : cr16.GetUpper()).AsUInt16()) - cOff;
+                    var yy = kY * luma + round;
+                    var r = Vector256.Min(Vector256.Max(Vector256.ShiftRightArithmetic(yy + kCrR * v, 16), Vector256<int>.Zero), max);
+                    var g = Vector256.Min(Vector256.Max(Vector256.ShiftRightArithmetic(yy - kCbG * u - kCrG * v, 16), Vector256<int>.Zero), max);
+                    var b = Vector256.Min(Vector256.Max(Vector256.ShiftRightArithmetic(yy + kCbB * u, 16), Vector256<int>.Zero), max);
+                    (r | Vector256.ShiftLeft(g, 8) | Vector256.ShiftLeft(b, 16) | opaque).AsByte()
+                        .StoreUnsafe(ref dRef, (nuint)((x + half * 8) * 4));
+                }
             }
-            else if (subX == 0)
+        }
+
+        {
+            var yOff = Vector128.Create(k.YOffset);
+            var cOff = Vector128.Create(k.COffset);
+            var kY = Vector128.Create(k.Y);
+            var kCrR = Vector128.Create(crR);
+            var kCbG = Vector128.Create(cbG);
+            var kCrG = Vector128.Create(crG);
+            var kCbB = Vector128.Create(cbB);
+            var round = Vector128.Create(32768);
+            var max = Vector128.Create(255);
+            var opaque = Vector128.Create(unchecked((int)0xFF000000));
+            var dup = Vector128.Create((ushort)0, 0, 1, 1, 2, 2, 3, 3);
+            for (; x + 8 <= width; x += 8)
             {
-                cbv = Load8(cb, x);
-                crv = Load8(cr, x);
-            }
-            else
-            {
-                int cx = x >> 1;
-                if (cx + 8 > cb.Length || cx + 8 > cr.Length)
+                int cx = x >> subX;
+                if (!monochrome && cx + (8 >> subX) > chromaLen)
                     break; // the scalar tail finishes the row
-                cbv = Vector128.Shuffle(Load8(cb, cx), dup);
-                crv = Vector128.Shuffle(Load8(cr, cx), dup);
+                var yv = Px.Load8U16(ref Unsafe.Add(ref yRef, (nint)x));
+                Vector128<ushort> cbv, crv;
+                if (monochrome)
+                {
+                    cbv = crv = yv; // multiplied by zero coefficients
+                }
+                else if (subX == 0)
+                {
+                    cbv = Px.Load8U16(ref Unsafe.Add(ref cbRef, (nint)cx));
+                    crv = Px.Load8U16(ref Unsafe.Add(ref crRef, (nint)cx));
+                }
+                else
+                {
+                    // Four chroma samples, each for two pixels (a full 8-sample load could read past the row).
+                    cbv = Vector128.Shuffle(Load4U16(ref Unsafe.Add(ref cbRef, (nint)cx)), dup);
+                    crv = Vector128.Shuffle(Load4U16(ref Unsafe.Add(ref crRef, (nint)cx)), dup);
+                }
+                for (int half = 0; half < 2; half++)
+                {
+                    var luma = (half == 0 ? Vector128.WidenLower(yv) : Vector128.WidenUpper(yv)).AsInt32() - yOff;
+                    var u = (half == 0 ? Vector128.WidenLower(cbv) : Vector128.WidenUpper(cbv)).AsInt32() - cOff;
+                    var v = (half == 0 ? Vector128.WidenLower(crv) : Vector128.WidenUpper(crv)).AsInt32() - cOff;
+                    var yy = kY * luma + round;
+                    var r = Vector128.Min(Vector128.Max(Vector128.ShiftRightArithmetic(yy + kCrR * v, 16), Vector128<int>.Zero), max);
+                    var g = Vector128.Min(Vector128.Max(Vector128.ShiftRightArithmetic(yy - kCbG * u - kCrG * v, 16), Vector128<int>.Zero), max);
+                    var b = Vector128.Min(Vector128.Max(Vector128.ShiftRightArithmetic(yy + kCbB * u, 16), Vector128<int>.Zero), max);
+                    (r | Vector128.ShiftLeft(g, 8) | Vector128.ShiftLeft(b, 16) | opaque).AsByte()
+                        .StoreUnsafe(ref dRef, (nuint)((x + half * 4) * 4));
+                }
             }
-            Pixels8(Vector128.WidenLower(yv), Vector128.WidenLower(cbv), Vector128.WidenLower(crv)).CopyTo(dst.Slice(x * 4, 16));
-            Pixels8(Vector128.WidenUpper(yv), Vector128.WidenUpper(cbv), Vector128.WidenUpper(crv)).CopyTo(dst.Slice(x * 4 + 16, 16));
         }
         return x;
+    }
 
-        Vector128<byte> Pixels8(Vector128<uint> ys, Vector128<uint> cbs, Vector128<uint> crs)
-        {
-            var luma = ys.AsInt32() - yOff;
-            var u = cbs.AsInt32() - cOff;
-            var v = crs.AsInt32() - cOff;
-            var yy = kY * luma + round;
-            var r = Clamp(Vector128.ShiftRightArithmetic(yy + kCrR * v, 16), max);
-            var g = Clamp(Vector128.ShiftRightArithmetic(yy - kCbG * u - kCrG * v, 16), max);
-            var b = Clamp(Vector128.ShiftRightArithmetic(yy + kCbB * u, 16), max);
-            return (r | Vector128.ShiftLeft(g, 8) | Vector128.ShiftLeft(b, 16) | opaque).AsByte();
-        }
+    /// <summary>Four samples into the low 16-bit lanes (the upper four lanes are not used).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ushort> Load4U16<T>(ref T p) where T : unmanaged
+    {
+        if (typeof(T) == typeof(byte))
+            return Vector128.WidenLower(Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<uint>(ref Unsafe.As<T, byte>(ref p))).AsByte());
+        return Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<T, byte>(ref p))).AsUInt16();
     }
 
     /// <summary>
