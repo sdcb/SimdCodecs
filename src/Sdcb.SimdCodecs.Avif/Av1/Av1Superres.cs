@@ -84,13 +84,28 @@ internal static class Av1Superres
     /// <summary>
     /// Horizontally upscales every plane in <paramref name="srcPlanes"/> from <c>FrameWidth</c>
     /// to <c>UpscaledWidth</c> into <paramref name="dstPlanes"/> (sharing <see cref="Av1Picture.PlaneStrides"/>).
+    /// Both are <c>byte[][]</c> or both <c>ushort[][]</c> (see <see cref="Px"/>).
     /// </summary>
     internal static void Apply(
         Av1SequenceHeader seq,
         Av1FrameHeader fh,
         Av1Picture pic,
-        ushort[][] srcPlanes,
-        ushort[][] dstPlanes)
+        Array srcPlanes,
+        Array dstPlanes)
+    {
+        if (srcPlanes is byte[][] srcBytes)
+            ApplyCore(seq, fh, pic, srcBytes, (byte[][])dstPlanes);
+        else
+            ApplyCore(seq, fh, pic, (ushort[][])srcPlanes, (ushort[][])dstPlanes);
+    }
+
+    private static void ApplyCore<T>(
+        Av1SequenceHeader seq,
+        Av1FrameHeader fh,
+        Av1Picture pic,
+        T[][] srcPlanes,
+        T[][] dstPlanes)
+        where T : unmanaged
     {
         int bitDepth = seq.BitDepth;
         for (int plane = 0; plane < seq.NumPlanes; plane++)
@@ -111,8 +126,8 @@ internal static class Av1Superres
             int miW = fh.MiCols >> subX;
             int maxX = miW * 4 - 1;
             int stride = pic.PlaneStrides[plane];
-            ushort[] src = srcPlanes[plane];
-            ushort[] dst = dstPlanes[plane];
+            T[] src = srcPlanes[plane];
+            T[] dst = dstPlanes[plane];
 
             if (planeH >= 64)
             {
@@ -126,9 +141,10 @@ internal static class Av1Superres
         }
     }
 
-    private static void UpscaleRow(
-        ushort[] src, ushort[] dst, int stride, int y,
+    internal static void UpscaleRow<T>(
+        T[] src, T[] dst, int stride, int y,
         int upscaledPlaneW, long initialSubpelX, long stepX, int maxX, int bitDepth)
+        where T : unmanaged
     {
         int rowOff = y * stride;
         for (int x = 0; x < upscaledPlaneW; x++)
@@ -141,9 +157,9 @@ internal static class Av1Superres
             for (int k = 0; k < SuperresFilterTaps; k++)
             {
                 int sampleX = Av1Constants.Clip3(0, maxX, srcXPx + (k - SuperresFilterOffset));
-                sum += src[rowOff + sampleX] * UpscaleFilter[fOff + k];
+                sum += Px.Get(src[rowOff + sampleX]) * UpscaleFilter[fOff + k];
             }
-            dst[rowOff + x] = (ushort)Av1Constants.Clip1(Av1Constants.Round2(sum, FilterBits), bitDepth);
+            dst[rowOff + x] = Px.Make<T>(Av1Constants.Clip1(Av1Constants.Round2(sum, FilterBits), bitDepth));
         }
     }
 }

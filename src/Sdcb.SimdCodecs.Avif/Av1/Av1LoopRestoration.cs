@@ -33,14 +33,34 @@ internal static class Av1LoopRestoration
         return true;
     }
 
+    /// <summary>
+    /// Restores <paramref name="cdefPlanes"/> into <paramref name="dstPlanes"/> (in place when they are the same
+    /// object). The three plane sets are all <c>byte[][]</c> or all <c>ushort[][]</c> (see <see cref="Px"/>).
+    /// </summary>
     internal static void Apply(
         Av1SequenceHeader seq,
         Av1FrameHeader fh,
         Av1Picture pic,
         Av1FrameState st,
-        ushort[][] deblockPlanes,
-        ushort[][] cdefPlanes,
-        ushort[][] dstPlanes)
+        Array deblockPlanes,
+        Array cdefPlanes,
+        Array dstPlanes)
+    {
+        if (cdefPlanes is byte[][] cdefBytes)
+            ApplyCore(seq, fh, pic, st, (byte[][])deblockPlanes, cdefBytes, (byte[][])dstPlanes);
+        else
+            ApplyCore(seq, fh, pic, st, (ushort[][])deblockPlanes, (ushort[][])cdefPlanes, (ushort[][])dstPlanes);
+    }
+
+    private static void ApplyCore<T>(
+        Av1SequenceHeader seq,
+        Av1FrameHeader fh,
+        Av1Picture pic,
+        Av1FrameState st,
+        T[][] deblockPlanes,
+        T[][] cdefPlanes,
+        T[][] dstPlanes)
+        where T : unmanaged
     {
         // In place (dstPlanes is cdefPlanes) when the caller has the deblocked frame apart: every unit reads its
         // source from a copy (BuildSource) except its own CDEF samples, which it reads before it writes them, and
@@ -79,9 +99,9 @@ internal static class Av1LoopRestoration
             int planeEndY = planeH - 1;
 
             int stride = pic.PlaneStrides[plane];
-            ushort[] deblock = deblockPlanes[plane];
-            ushort[] cdef = cdefPlanes[plane];
-            ushort[] dst = dstPlanes[plane];
+            T[] deblock = deblockPlanes[plane];
+            T[] cdef = cdefPlanes[plane];
+            T[] dst = dstPlanes[plane];
 
             int stripeH = 64 >> subY;
             int stripeOffset = 8 >> subY;
@@ -109,8 +129,8 @@ internal static class Av1LoopRestoration
                         sgrB: ArrayPool<int>.Shared.Rent(sgrAbLen),
                         sgrF0: ArrayPool<int>.Shared.Rent(sgrFLen),
                         sgrF1: ArrayPool<int>.Shared.Rent(sgrFLen),
-                        src: ArrayPool<ushort>.Shared.Rent(srcLen),
-                        left: ArrayPool<ushort>.Shared.Rent(leftLen)),
+                        src: ArrayPool<T>.Shared.Rent(srcLen),
+                        left: ArrayPool<T>.Shared.Rent(leftLen)),
                     (stripeNum, _, scratch) =>
                     {
                         ProcessStripe(
@@ -127,8 +147,8 @@ internal static class Av1LoopRestoration
                         ArrayPool<int>.Shared.Return(scratch.sgrB);
                         ArrayPool<int>.Shared.Return(scratch.sgrF0);
                         ArrayPool<int>.Shared.Return(scratch.sgrF1);
-                        ArrayPool<ushort>.Shared.Return(scratch.src);
-                        ArrayPool<ushort>.Shared.Return(scratch.left);
+                        ArrayPool<T>.Shared.Return(scratch.src);
+                        ArrayPool<T>.Shared.Return(scratch.left);
                     });
             }
             else
@@ -138,8 +158,8 @@ internal static class Av1LoopRestoration
                 var sgrB = ArrayPool<int>.Shared.Rent(sgrAbLen);
                 var sgrF0 = ArrayPool<int>.Shared.Rent(sgrFLen);
                 var sgrF1 = ArrayPool<int>.Shared.Rent(sgrFLen);
-                var src = ArrayPool<ushort>.Shared.Rent(srcLen);
-                var left = ArrayPool<ushort>.Shared.Rent(leftLen);
+                var src = ArrayPool<T>.Shared.Rent(srcLen);
+                var left = ArrayPool<T>.Shared.Rent(leftLen);
                 try
                 {
                     for (int stripeNum = 0; stripeNum < maxStripe; stripeNum++)
@@ -158,18 +178,19 @@ internal static class Av1LoopRestoration
                     ArrayPool<int>.Shared.Return(sgrB);
                     ArrayPool<int>.Shared.Return(sgrF0);
                     ArrayPool<int>.Shared.Return(sgrF1);
-                    ArrayPool<ushort>.Shared.Return(src);
-                    ArrayPool<ushort>.Shared.Return(left);
+                    ArrayPool<T>.Shared.Return(src);
+                    ArrayPool<T>.Shared.Return(left);
                 }
             }
         }
     }
 
-    private static void ProcessStripe(
+    private static void ProcessStripe<T>(
         Av1FrameState st, int plane, int bitDepth, int interRound0, int interRound1,
         int unitSize, int unitRows, int unitCols, int planeW, int planeH, int planeEndX, int planeEndY,
-        int stride, ushort[] deblock, ushort[] cdef, ushort[] dst, int stripeH, int stripeOffset, int stripeNum,
-        int[] wienerInter, int[] sgrA, int[] sgrB, int[] sgrF0, int[] sgrF1, ushort[] src, ushort[] left)
+        int stride, T[] deblock, T[] cdef, T[] dst, int stripeH, int stripeOffset, int stripeNum,
+        int[] wienerInter, int[] sgrA, int[] sgrB, int[] sgrF0, int[] sgrF1, T[] src, T[] left)
+        where T : unmanaged
     {
         bool inPlace = ReferenceEquals(cdef, dst);
         int stripeStartY = stripeNum * stripeH - stripeOffset;
@@ -249,9 +270,10 @@ internal static class Av1LoopRestoration
     /// then to two rows beyond the stripe, rows outside the stripe from the deblocked frame, rows inside from CDEF's
     /// output. The source plane and row depend on the row alone, so they are chosen once per row.
     /// </summary>
-    private static void BuildSource(
-        ushort[] deblock, ushort[] cdef, int stride, int x, int y, int w, int h,
-        int stripeStartY, int stripeEndY, int planeEndX, int planeEndY, ushort[] src)
+    private static void BuildSource<T>(
+        T[] deblock, T[] cdef, int stride, int x, int y, int w, int h,
+        int stripeStartY, int stripeEndY, int planeEndX, int planeEndY, T[] src)
+        where T : unmanaged
     {
         int srcStride = w + 8;
         int cLo = Math.Clamp(4 - x, 0, srcStride);                  // first column inside the plane
@@ -259,7 +281,7 @@ internal static class Av1LoopRestoration
         for (int r = 0; r < h + 6; r++)
         {
             int sy = Math.Clamp(y + r - 3, 0, planeEndY);
-            ushort[] buf;
+            T[] buf;
             if (sy < stripeStartY)
             {
                 sy = Math.Max(sy, stripeStartY - 2);
@@ -275,7 +297,7 @@ internal static class Av1LoopRestoration
                 buf = cdef;
             }
             int rowOff = sy * stride;
-            Span<ushort> dst = src.AsSpan(r * srcStride, srcStride);
+            Span<T> dst = src.AsSpan(r * srcStride, srcStride);
             dst.Slice(0, cLo).Fill(buf[rowOff]);
             buf.AsSpan(rowOff + x - 4 + cLo, cHi - cLo).CopyTo(dst.Slice(cLo));
             dst.Slice(cHi).Fill(buf[rowOff + planeEndX]);
@@ -283,12 +305,13 @@ internal static class Av1LoopRestoration
     }
 
     [System.Runtime.CompilerServices.SkipLocalsInit] // every stackalloc element read is written first (audited)
-    private static void ApplyWiener(
-        ushort[] src, ushort[] dst, int stride, int bitDepth,
+    private static void ApplyWiener<T>(
+        T[] src, T[] dst, int stride, int bitDepth,
         int interRound0, int interRound1,
         sbyte[] wienerCoeffs, int coeffOff,
         int x, int y, int w, int h,
         int[] intermediate)
+        where T : unmanaged
     {
         Span<int> vFilter = stackalloc int[7];
         Span<int> hFilter = stackalloc int[7];
@@ -305,7 +328,7 @@ internal static class Av1LoopRestoration
         // Horizontal: output column c of source row r reads source columns c - 3 .. c + 3, at src[r][c + 1 .. c + 7].
         for (int r = 0; r < h + 6; r++)
         {
-            ReadOnlySpan<ushort> row = src.AsSpan(r * srcStride + 1, w + 6);
+            ReadOnlySpan<T> row = src.AsSpan(r * srcStride + 1, w + 6);
             Span<int> outRow = intermediate.AsSpan(r * w, w);
             int done = Vector128.IsHardwareAccelerated ? WienerRowHVector(row, outRow, hFilter, interRound0, minInter, maxInter) : 0;
             WienerRowHScalar(row, outRow, hFilter, interRound0, minInter, maxInter, done);
@@ -314,25 +337,27 @@ internal static class Av1LoopRestoration
         // Vertical: output row r reads intermediate rows r .. r + 6.
         for (int r = 0; r < h; r++)
         {
-            Span<ushort> outRow = dst.AsSpan((y + r) * stride + x, w);
+            Span<T> outRow = dst.AsSpan((y + r) * stride + x, w);
             int done = Vector128.IsHardwareAccelerated ? WienerRowVVector(intermediate, r, w, vFilter, interRound1, maxSample, outRow) : 0;
             WienerRowVScalar(intermediate, r, w, vFilter, interRound1, maxSample, outRow, done);
         }
     }
 
-    internal static void WienerRowHScalar(ReadOnlySpan<ushort> row, Span<int> outRow, ReadOnlySpan<int> f, int round0, int minInter, int maxInter, int start)
+    internal static void WienerRowHScalar<T>(ReadOnlySpan<T> row, Span<int> outRow, ReadOnlySpan<int> f, int round0, int minInter, int maxInter, int start)
+        where T : unmanaged
     {
         for (int c = start; c < outRow.Length; c++)
         {
             int s = 0;
             for (int t = 0; t < 7; t++)
-                s += f[t] * row[c + t];
+                s += f[t] * Px.Get(row[c + t]);
             outRow[c] = Av1Constants.Clip3(minInter, maxInter, Av1Constants.Round2(s, round0));
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static int WienerRowHVector(ReadOnlySpan<ushort> row, Span<int> outRow, ReadOnlySpan<int> f, int round0, int minInter, int maxInter)
+    internal static int WienerRowHVector<T>(ReadOnlySpan<T> row, Span<int> outRow, ReadOnlySpan<int> f, int round0, int minInter, int maxInter)
+        where T : unmanaged
     {
         var f0 = Vector128.Create(f[0]); var f1 = Vector128.Create(f[1]); var f2 = Vector128.Create(f[2]); var f3 = Vector128.Create(f[3]);
         var f4 = Vector128.Create(f[4]); var f5 = Vector128.Create(f[5]); var f6 = Vector128.Create(f[6]);
@@ -350,19 +375,21 @@ internal static class Av1LoopRestoration
         return c;
     }
 
-    internal static void WienerRowVScalar(int[] inter, int r, int w, ReadOnlySpan<int> f, int round1, int maxSample, Span<ushort> outRow, int start)
+    internal static void WienerRowVScalar<T>(int[] inter, int r, int w, ReadOnlySpan<int> f, int round1, int maxSample, Span<T> outRow, int start)
+        where T : unmanaged
     {
         for (int c = start; c < w; c++)
         {
             int s = 0;
             for (int t = 0; t < 7; t++)
                 s += f[t] * inter[(r + t) * w + c];
-            outRow[c] = (ushort)Math.Clamp(Av1Constants.Round2(s, round1), 0, maxSample);
+            outRow[c] = Px.Make<T>(Math.Clamp(Av1Constants.Round2(s, round1), 0, maxSample));
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static int WienerRowVVector(int[] inter, int r, int w, ReadOnlySpan<int> f, int round1, int maxSample, Span<ushort> outRow)
+    internal static int WienerRowVVector<T>(int[] inter, int r, int w, ReadOnlySpan<int> f, int round1, int maxSample, Span<T> outRow)
+        where T : unmanaged
     {
         var rnd = Vector128.Create(1 << (round1 - 1));
         var max = Vector128.Create(maxSample);
@@ -391,11 +418,12 @@ internal static class Av1LoopRestoration
         filter[3] = 128 - 2 * (c0 + c1 + c2);
     }
 
-    private static void ApplySgr(
-        ushort[] src, ushort[] cdef, ushort[] dst, int stride, int bitDepth,
+    private static void ApplySgr<T>(
+        T[] src, T[] cdef, T[] dst, int stride, int bitDepth,
         int set, int w0, int w1,
         int x, int y, int w, int h,
         int[] bufA, int[] bufB, int[] flt0, int[] flt1)
+        where T : unmanaged
     {
         int r0 = Av1Tables.SgrParams[set * 4];
         int eps0 = Av1Tables.SgrParams[set * 4 + 1];
@@ -412,32 +440,34 @@ internal static class Av1LoopRestoration
         for (int i = 0; i < h; i++)
         {
             int cdefRow = (y + i) * stride + x;
-            ReadOnlySpan<ushort> u = cdef.AsSpan(cdefRow, w);
+            ReadOnlySpan<T> u = cdef.AsSpan(cdefRow, w);
             ReadOnlySpan<int> f0 = r0 != 0 ? flt0.AsSpan(i * w, w) : default;
             ReadOnlySpan<int> f1 = r1 != 0 ? flt1.AsSpan(i * w, w) : default;
-            Span<ushort> outRow = dst.AsSpan(cdefRow, w);
+            Span<T> outRow = dst.AsSpan(cdefRow, w);
             int done = Vector128.IsHardwareAccelerated ? SgrCombineVector(u, f0, f1, w0, w1, w2, maxSample, outRow) : 0;
             SgrCombineScalar(u, f0, f1, w0, w1, w2, maxSample, outRow, done);
         }
     }
 
     /// <summary>Projection of §7.17.4: an absent filter (radius 0) contributes the source sample itself.</summary>
-    internal static void SgrCombineScalar(ReadOnlySpan<ushort> cdefRow, ReadOnlySpan<int> f0, ReadOnlySpan<int> f1,
-        int w0, int w1, int w2, int maxSample, Span<ushort> outRow, int start)
+    internal static void SgrCombineScalar<T>(ReadOnlySpan<T> cdefRow, ReadOnlySpan<int> f0, ReadOnlySpan<int> f1,
+        int w0, int w1, int w2, int maxSample, Span<T> outRow, int start)
+        where T : unmanaged
     {
         for (int j = start; j < outRow.Length; j++)
         {
-            int u = cdefRow[j] << SgrprojRstBits;
+            int u = Px.Get(cdefRow[j]) << SgrprojRstBits;
             int v = w1 * u;
             v += w0 * (f0.IsEmpty ? u : f0[j]);
             v += w2 * (f1.IsEmpty ? u : f1[j]);
-            outRow[j] = (ushort)Math.Clamp(Av1Constants.Round2(v, SgrprojRstBits + SgrprojPrjBits), 0, maxSample);
+            outRow[j] = Px.Make<T>(Math.Clamp(Av1Constants.Round2(v, SgrprojRstBits + SgrprojPrjBits), 0, maxSample));
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static int SgrCombineVector(ReadOnlySpan<ushort> cdefRow, ReadOnlySpan<int> f0, ReadOnlySpan<int> f1,
-        int w0, int w1, int w2, int maxSample, Span<ushort> outRow)
+    internal static int SgrCombineVector<T>(ReadOnlySpan<T> cdefRow, ReadOnlySpan<int> f0, ReadOnlySpan<int> f1,
+        int w0, int w1, int w2, int maxSample, Span<T> outRow)
+        where T : unmanaged
     {
         const int shift = SgrprojRstBits + SgrprojPrjBits;
         var vW0 = Vector128.Create(w0);
@@ -475,10 +505,11 @@ internal static class Av1LoopRestoration
     /// window's rows, slid along the row; the integers are those of the per-position sums.
     /// </summary>
     [System.Runtime.CompilerServices.SkipLocalsInit] // every stackalloc element read is written first (audited)
-    private static void BoxFilter(
-        ushort[] src, ushort[] cdef, int stride, int bitDepth,
+    private static void BoxFilter<T>(
+        T[] src, T[] cdef, int stride, int bitDepth,
         int x, int y, int w, int h, int r, int eps, int pass,
         int[] bufA, int[] bufB, int[] outF)
+        where T : unmanaged
     {
         int n = (2 * r + 1) * (2 * r + 1);
         int n2e = n * n * eps;
@@ -535,14 +566,15 @@ internal static class Av1LoopRestoration
             int mode = pass != 0 ? 0 : (i & 1) != 0 ? 1 : 2;
             ReadOnlySpan<int> aUp = bufA.AsSpan(i * abStride, abStride), aMid = bufA.AsSpan((i + 1) * abStride, abStride), aDown = bufA.AsSpan((i + 2) * abStride, abStride);
             ReadOnlySpan<int> bUp = bufB.AsSpan(i * abStride, abStride), bMid = bufB.AsSpan((i + 1) * abStride, abStride), bDown = bufB.AsSpan((i + 2) * abStride, abStride);
-            ReadOnlySpan<ushort> cdefRow = cdef.AsSpan((y + i) * stride + x, w);
+            ReadOnlySpan<T> cdefRow = cdef.AsSpan((y + i) * stride + x, w);
             Span<int> outRow = outF.AsSpan(i * w, w);
             int done = Vector128.IsHardwareAccelerated ? SgrFilterRowVector(aUp, aMid, aDown, bUp, bMid, bDown, cdefRow, outRow, mode, totalShift) : 0;
             SgrFilterRowScalar(aUp, aMid, aDown, bUp, bMid, bDown, cdefRow, outRow, mode, totalShift, done);
         }
     }
 
-    private static void AccumulateColumns(ReadOnlySpan<ushort> row, Span<int> colB, Span<int> colA)
+    private static void AccumulateColumns<T>(ReadOnlySpan<T> row, Span<int> colB, Span<int> colA)
+        where T : unmanaged
     {
         int c = 0;
         if (Vector128.IsHardwareAccelerated)
@@ -556,7 +588,7 @@ internal static class Av1LoopRestoration
         }
         for (; c < row.Length; c++)
         {
-            int v = row[c];
+            int v = Px.Get(row[c]);
             colB[c] += v;
             colA[c] += v * v;
         }
@@ -566,9 +598,10 @@ internal static class Av1LoopRestoration
     /// One output row of the box filter: the weighted 3x3 (or 1x3 / 2x3) sums of A and B around each position,
     /// then <c>Round2(a · source + b, shift)</c>. Row spans start at position -1.
     /// </summary>
-    internal static void SgrFilterRowScalar(ReadOnlySpan<int> aUp, ReadOnlySpan<int> aMid, ReadOnlySpan<int> aDown,
+    internal static void SgrFilterRowScalar<T>(ReadOnlySpan<int> aUp, ReadOnlySpan<int> aMid, ReadOnlySpan<int> aDown,
         ReadOnlySpan<int> bUp, ReadOnlySpan<int> bMid, ReadOnlySpan<int> bDown,
-        ReadOnlySpan<ushort> cdefRow, Span<int> outRow, int mode, int totalShift, int start)
+        ReadOnlySpan<T> cdefRow, Span<int> outRow, int mode, int totalShift, int start)
+        where T : unmanaged
     {
         for (int j = start; j < outRow.Length; j++)
         {
@@ -588,14 +621,15 @@ internal static class Av1LoopRestoration
                 a = 6 * (aUp[j + 1] + aDown[j + 1]) + 5 * (aUp[j] + aUp[j + 2] + aDown[j] + aDown[j + 2]);
                 b = 6 * (bUp[j + 1] + bDown[j + 1]) + 5 * (bUp[j] + bUp[j + 2] + bDown[j] + bDown[j + 2]);
             }
-            outRow[j] = Av1Constants.Round2(a * cdefRow[j] + b, totalShift);
+            outRow[j] = Av1Constants.Round2(a * Px.Get(cdefRow[j]) + b, totalShift);
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static int SgrFilterRowVector(ReadOnlySpan<int> aUp, ReadOnlySpan<int> aMid, ReadOnlySpan<int> aDown,
+    internal static int SgrFilterRowVector<T>(ReadOnlySpan<int> aUp, ReadOnlySpan<int> aMid, ReadOnlySpan<int> aDown,
         ReadOnlySpan<int> bUp, ReadOnlySpan<int> bMid, ReadOnlySpan<int> bDown,
-        ReadOnlySpan<ushort> cdefRow, Span<int> outRow, int mode, int totalShift)
+        ReadOnlySpan<T> cdefRow, Span<int> outRow, int mode, int totalShift)
+        where T : unmanaged
     {
         var rnd = Vector128.Create(1 << (totalShift - 1));
         int j = 0;
@@ -632,13 +666,13 @@ internal static class Av1LoopRestoration
         + (Vector128.Create(up.Slice(j, 4)) + Vector128.Create(up.Slice(j + 2, 4)) + Vector128.Create(down.Slice(j, 4))
             + Vector128.Create(down.Slice(j + 2, 4))) * 3;
 
-    /// <summary>Four samples widened to int lanes.</summary>
+    /// <summary>Four samples widened to int lanes (the slice checks that four are there).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<int> Load4(ReadOnlySpan<ushort> src4) =>
-        Vector128.WidenLower(Vector128.CreateScalarUnsafe(MemoryMarshal.Read<ulong>(MemoryMarshal.AsBytes(src4.Slice(0, 4)))).AsUInt16()).AsInt32();
+    private static Vector128<int> Load4<T>(ReadOnlySpan<T> src4) where T : unmanaged =>
+        Px.Load4(ref MemoryMarshal.GetReference(src4.Slice(0, 4)));
 
-    /// <summary>Stores the four low 16-bit lanes of <paramref name="v"/> (values below 2^16).</summary>
+    /// <summary>Stores four clamped int lanes of <paramref name="v"/> as samples (the slice checks that four fit).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Store4(Vector128<int> v, Span<ushort> dst4) =>
-        MemoryMarshal.Write(MemoryMarshal.AsBytes(dst4.Slice(0, 4)), Vector128.Narrow(v.AsUInt32(), v.AsUInt32()).AsUInt64().ToScalar());
+    private static void Store4<T>(Vector128<int> v, Span<T> dst4) where T : unmanaged =>
+        Px.Store4(ref MemoryMarshal.GetReference(dst4.Slice(0, 4)), v);
 }

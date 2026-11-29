@@ -416,10 +416,37 @@ internal static class Av1FilmGrain
             }
         }
 
-        ushort[] outY = pic.Planes[0];
+        if (pic.BytePlanes)
+        {
+            AddNoise(fg, pic, pic.PlanesOf<byte>(), w, h, wChroma, hChroma, bitDepth, numPlanes, subX, subY,
+                grainMin, grainMax, minValue, maxLuma, maxChroma, scalingShift,
+                lumaStripeW, chromaStripeW, cStripeH, chromaW, lumaGrain, cbGrain, crGrain, fullLutY, fullLutU, fullLutV);
+        }
+        else
+        {
+            AddNoise(fg, pic, pic.PlanesOf<ushort>(), w, h, wChroma, hChroma, bitDepth, numPlanes, subX, subY,
+                grainMin, grainMax, minValue, maxLuma, maxChroma, scalingShift,
+                lumaStripeW, chromaStripeW, cStripeH, chromaW, lumaGrain, cbGrain, crGrain, fullLutY, fullLutU, fullLutV);
+        }
+    }
+
+    /// <summary>
+    /// The noise of §7.18.3.5 added stripe by stripe (only two stripes of grain live at once) to the planes of
+    /// <paramref name="pic"/>, with samples of type <typeparamref name="T"/> (see <see cref="Px"/>).
+    /// </summary>
+    private static void AddNoise<T>(
+        Av1FilmGrainParams fg, Av1Picture pic, T[][] planes, int w, int h, int wChroma, int hChroma, int bitDepth,
+        int numPlanes, int subX, int subY, int grainMin, int grainMax,
+        int minValue, int maxLuma, int maxChroma, int scalingShift,
+        int lumaStripeW, int chromaStripeW, int cStripeH, int chromaW,
+        int[] lumaGrain, int[]? cbGrain, int[]? crGrain,
+        ushort[] fullLutY, ushort[]? fullLutU, ushort[]? fullLutV)
+        where T : unmanaged
+    {
+        T[] outY = planes[0];
         int strideY = pic.PlaneStrides[0];
-        ushort[]? outU = numPlanes > 1 ? pic.Planes[1] : null;
-        ushort[]? outV = numPlanes > 1 ? pic.Planes[2] : null;
+        T[]? outU = numPlanes > 1 ? planes[1] : null;
+        T[]? outV = numPlanes > 1 ? planes[2] : null;
         int strideU = numPlanes > 1 ? pic.PlaneStrides[1] : 0;
         int strideV = numPlanes > 1 ? pic.PlaneStrides[2] : 0;
 
@@ -587,7 +614,7 @@ internal static class Av1FilmGrain
         }
     }
 
-    private static void BlendStripe(
+    private static void BlendStripe<T>(
         Av1FilmGrainParams fg, int lumaNum, int w, int h, int wChroma, int hChroma, int bitDepth,
         int numPlanes, int subX, int subY, int grainMin, int grainMax,
         int minValue, int maxLuma, int maxChroma, int scalingShift,
@@ -596,7 +623,8 @@ internal static class Av1FilmGrain
         int[] curStripeU, int[] prevStripeU,
         int[] curStripeV, int[] prevStripeV,
         ushort[] fullLutY, ushort[]? fullLutU, ushort[]? fullLutV,
-        ushort[] outY, int strideY, ushort[]? outU, int strideU, ushort[]? outV, int strideV)
+        T[] outY, int strideY, T[]? outU, int strideU, T[]? outV, int strideV)
+        where T : unmanaged
     {
         // First blend chroma rows in this stripe (reads original unmodified OutY!)
         if (numPlanes > 1 && (fg.NumCbPoints > 0 || fg.NumCrPoints > 0 || fg.ChromaScalingFromLuma))
@@ -618,12 +646,12 @@ internal static class Av1FilmGrain
                 {
                     int lumaX = x << subX;
                     int averageLuma = subX != 0
-                        ? Av1Constants.Round2(outY[yRowOff + lumaX] + outY[yRowOff + Math.Min(lumaX + 1, w - 1)], 1)
-                        : outY[yRowOff + lumaX];
+                        ? Av1Constants.Round2(Px.Get(outY[yRowOff + lumaX]) + Px.Get(outY[yRowOff + Math.Min(lumaX + 1, w - 1)]), 1)
+                        : Px.Get(outY[yRowOff + lumaX]);
 
                     if (fg.NumCbPoints > 0 || fg.ChromaScalingFromLuma)
                     {
-                        int orig = outU![uRowOff + x];
+                        int orig = Px.Get(outU![uRowOff + x]);
                         int merged;
                         if (fg.ChromaScalingFromLuma)
                         {
@@ -644,12 +672,12 @@ internal static class Av1FilmGrain
                             noise = Av1Constants.Clip3(grainMin, grainMax, Av1Constants.Round2(noise, 5));
                         }
                         noise = Av1Constants.Round2(fullLutU![merged] * noise, scalingShift);
-                        outU[uRowOff + x] = (ushort)Av1Constants.Clip3(minValue, maxChroma, orig + noise);
+                        outU[uRowOff + x] = Px.Make<T>(Av1Constants.Clip3(minValue, maxChroma, orig + noise));
                     }
 
                     if (fg.NumCrPoints > 0 || fg.ChromaScalingFromLuma)
                     {
-                        int orig = outV![vRowOff + x];
+                        int orig = Px.Get(outV![vRowOff + x]);
                         int merged;
                         if (fg.ChromaScalingFromLuma)
                         {
@@ -670,7 +698,7 @@ internal static class Av1FilmGrain
                             noise = Av1Constants.Clip3(grainMin, grainMax, Av1Constants.Round2(noise, 5));
                         }
                         noise = Av1Constants.Round2(fullLutV![merged] * noise, scalingShift);
-                        outV[vRowOff + x] = (ushort)Av1Constants.Clip3(minValue, maxChroma, orig + noise);
+                        outV[vRowOff + x] = Px.Make<T>(Av1Constants.Clip3(minValue, maxChroma, orig + noise));
                     }
                 }
             }
@@ -691,7 +719,7 @@ internal static class Av1FilmGrain
 
                 for (int x = 0; x < w; x++)
                 {
-                    int orig = outY[yRowOff + x];
+                    int orig = Px.Get(outY[yRowOff + x]);
                     int noise = curStripeY[curRowOff + x];
                     if (vOverlap)
                     {
@@ -700,7 +728,7 @@ internal static class Av1FilmGrain
                         noise = Av1Constants.Clip3(grainMin, grainMax, Av1Constants.Round2(noise, 5));
                     }
                     noise = Av1Constants.Round2(fullLutY[orig] * noise, scalingShift);
-                    outY[yRowOff + x] = (ushort)Av1Constants.Clip3(minValue, maxLuma, orig + noise);
+                    outY[yRowOff + x] = Px.Make<T>(Av1Constants.Clip3(minValue, maxLuma, orig + noise));
                 }
             }
         }
