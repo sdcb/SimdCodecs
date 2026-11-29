@@ -23,26 +23,25 @@ internal sealed class Av1TileRecords : IDisposable
     /// </summary>
     internal readonly Av1Progress Parsed = new();
 
-    // Arrays outgrown while a reconstruction worker may still be reading them: returned to the pool on Dispose, not
-    // on Grow. A worker that read the old reference sees every record published before the swap in it.
-    private readonly List<object> _retired = [];
+    // Records go into chunks that never move once allocated: a reconstruction worker reads them while the parse pass
+    // adds more, and a store that grew by copying had to keep every outgrown array until the frame ended (and the
+    // pool's power-of-two rounding on top), about twice the records themselves at the peak.
+    internal readonly ChunkedStore<BlockRecord> Blocks = new(10);
+    internal readonly ChunkedStore<TxRecord> Txs = new(12);
 
-    internal BlockRecord[] Blocks = ArrayPool<BlockRecord>.Shared.Rent(256);
-    internal int BlockCount;
-    internal TxRecord[] Txs = ArrayPool<TxRecord>.Shared.Rent(1024);
-    internal int TxCount;
-
-    /// <summary>Nonzero coefficients as <c>(value &lt;&lt; 10) | position</c>: |value| &lt; 2^20 and position &lt; 1024.</summary>
-    internal int[] Coeffs = ArrayPool<int>.Shared.Rent(4096);
-    internal int CoeffCount;
+    /// <summary>
+    /// Coefficients per transform block, in scan order up to the end of block: each as a varint of its zigzag-coded
+    /// value (7 bits a byte, low bits first, at most 4 bytes for |value| &lt; 2^21), a zero as one byte.
+    /// </summary>
+    internal readonly ChunkedStore<byte> Coeffs = new(16);
 
     /// <summary>Palette colours (3 x 8) and warp samples, addressed by <see cref="BlockRecord.ExtraStart"/>.</summary>
-    internal int[] Extra = ArrayPool<int>.Shared.Rent(256);
-    internal int ExtraCount;
+    internal readonly ChunkedStore<int> Extra = new(12);
 
     /// <summary>Palette colour maps (luma then chroma, rows of the block's width), from <see cref="BlockRecord.MapStart"/>.</summary>
-    internal byte[] Maps = ArrayPool<byte>.Shared.Rent(1024);
-    internal int MapCount;
+    internal readonly ChunkedStore<byte> Maps = new(16);
+
+    internal int BlockCount => Blocks.Position;
 
     internal Av1TileRecords(int miRowStart, int miRowEnd, int miColStart, int miColEnd, int sbSize4)
     {
@@ -56,80 +55,74 @@ internal sealed class Av1TileRecords : IDisposable
         SbBlockStart = new int[SbRows * SbCols + 1];
     }
 
-    internal ref BlockRecord AddBlock()
+    public void Dispose()
     {
-        if (BlockCount == Blocks.Length)
-            Grow(ref Blocks, BlockCount + 1);
-        return ref Blocks[BlockCount++];
+        Blocks.Dispose();
+        Txs.Dispose();
+        Coeffs.Dispose();
+        Extra.Dispose();
+        Maps.Dispose();
+    }
+}
+
+/// <summary>
+/// An append-only store of fixed-size chunks (2^shift elements each, from the shared pool). <see cref="Reserve"/> hands
+/// out a run of consecutive elements inside one chunk (starting a new chunk when the run would not fit) and returns its
+/// position; positions of single elements are consecutive. Chunks never move, so a reader on another thread may index
+/// any position published to it while the writer appends (the chunk directory it reads is replaced, not changed).
+/// </summary>
+internal sealed class ChunkedStore<T> : IDisposable
+{
+    private readonly int _shift;
+    private readonly int _mask;
+    private T[][] _chunks = new T[4][];
+    private int _chunkCount;
+
+    /// <summary>The position the next <see cref="Reserve"/> of a run that fits starts at.</summary>
+    internal int Position { get; private set; }
+
+    internal ChunkedStore(int shift)
+    {
+        _shift = shift;
+        _mask = (1 << shift) - 1;
     }
 
-    internal ref TxRecord AddTx()
+    internal int Reserve(int count)
     {
-        if (TxCount == Txs.Length)
-            Grow(ref Txs, TxCount + 1);
-        return ref Txs[TxCount++];
+        if ((uint)count > (uint)(_mask + 1))
+            throw new InvalidDataException("AV1 tile record larger than a record chunk.");
+        int pos = Position;
+        if ((pos & _mask) + count > _mask + 1)
+            pos = (pos | _mask) + 1; // the run does not fit what is left of this chunk: start the next
+        int last = (pos + count - 1) >> _shift;
+        while (_chunkCount <= last)
+        {
+            if (_chunkCount == _chunks.Length)
+            {
+                var bigger = new T[_chunks.Length * 2][];
+                _chunks.AsSpan().CopyTo(bigger);
+                Volatile.Write(ref _chunks, bigger);
+            }
+            _chunks[_chunkCount++] = ArrayPool<T>.Shared.Rent(_mask + 1);
+        }
+        Position = pos + count;
+        return pos;
     }
 
-    internal Span<int> AddCoeffs(int count)
-    {
-        if (CoeffCount + count > Coeffs.Length)
-            Grow(ref Coeffs, CoeffCount + count);
-        var span = Coeffs.AsSpan(CoeffCount, count);
-        CoeffCount += count;
-        return span;
-    }
+    /// <summary>Gives back the unused tail of the last reservation (count elements), so the next one starts there.</summary>
+    internal void Unreserve(int count) => Position -= count;
 
-    internal Span<int> AddExtra(int count)
-    {
-        if (ExtraCount + count > Extra.Length)
-            Grow(ref Extra, ExtraCount + count);
-        var span = Extra.AsSpan(ExtraCount, count);
-        ExtraCount += count;
-        return span;
-    }
+    internal ref T this[int pos] => ref Volatile.Read(ref _chunks)[pos >> _shift][pos & _mask];
 
-    internal Span<byte> AddMap(int count)
-    {
-        if (MapCount + count > Maps.Length)
-            Grow(ref Maps, MapCount + count);
-        var span = Maps.AsSpan(MapCount, count);
-        MapCount += count;
-        return span;
-    }
-
-    private void Grow<T>(ref T[] array, int needed)
-    {
-        // A frame's records are bounded by its size (a block or transform block per 4x4 luma unit at most, a
-        // coefficient per sample), so doubling up to the request is bounded as well.
-        var bigger = ArrayPool<T>.Shared.Rent(Math.Max(needed, array.Length * 2));
-        array.AsSpan().CopyTo(bigger);
-        _retired.Add(array);
-        Volatile.Write(ref array, bigger);
-    }
+    internal Span<T> Slice(int pos, int count) => Volatile.Read(ref _chunks)[pos >> _shift].AsSpan(pos & _mask, count);
 
     public void Dispose()
     {
-        foreach (object old in _retired)
-        {
-            switch (old)
-            {
-                case BlockRecord[] b: ArrayPool<BlockRecord>.Shared.Return(b); break;
-                case TxRecord[] t: ArrayPool<TxRecord>.Shared.Return(t); break;
-                case int[] i: ArrayPool<int>.Shared.Return(i); break;
-                case byte[] m: ArrayPool<byte>.Shared.Return(m); break;
-            }
-        }
-        _retired.Clear();
-        ArrayPool<BlockRecord>.Shared.Return(Blocks);
-        ArrayPool<TxRecord>.Shared.Return(Txs);
-        ArrayPool<int>.Shared.Return(Coeffs);
-        ArrayPool<int>.Shared.Return(Extra);
-        ArrayPool<byte>.Shared.Return(Maps);
-        Blocks = [];
-        Txs = [];
-        Coeffs = [];
-        Extra = [];
-        Maps = [];
+        for (int i = 0; i < _chunkCount; i++)
+            ArrayPool<T>.Shared.Return(_chunks[i]);
+        _chunks = [];
+        _chunkCount = 0;
+        Position = 0;
     }
 }
 

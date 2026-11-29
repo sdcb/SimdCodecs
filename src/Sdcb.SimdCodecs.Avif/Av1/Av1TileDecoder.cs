@@ -292,7 +292,7 @@ internal sealed class Av1TileDecoder
     private void RecordBlock()
     {
         var rec = _records!;
-        ref BlockRecord b = ref rec.AddBlock();
+        ref BlockRecord b = ref rec.Blocks[rec.Blocks.Reserve(1)];
         b.MiRow = _miRow;
         b.MiCol = _miCol;
         b.MiSize = _miSize;
@@ -327,24 +327,36 @@ internal sealed class Av1TileDecoder
         b.CompoundType = (byte)_compoundType;
         b.MaskType = (byte)_maskType;
         b.NumWarpSamples = (byte)_numWarpSamples;
-        b.TxStart = rec.TxCount;
-        b.ExtraStart = rec.ExtraCount;
-        b.MapStart = rec.MapCount;
+        b.TxStart = rec.Txs.Position;
 
-        if (_isInter && _numWarpSamples > 0)
-            _warpCandList.AsSpan(0, _numWarpSamples * 4).CopyTo(rec.AddExtra(_numWarpSamples * 4));
-        if (_paletteSizeY > 0 || _paletteSizeUv > 0)
+        // The warp samples and palette of a block are one run of Extra, its luma and chroma maps one run of Maps.
+        bool palette = _paletteSizeY > 0 || _paletteSizeUv > 0;
+        int warpLen = _isInter ? _numWarpSamples * 4 : 0;
+        int extraLen = warpLen + (palette ? 24 : 0);
+        if (extraLen > 0)
         {
-            var pal = rec.AddExtra(24);
-            _curPalY.CopyTo(pal);
-            _curPalU.CopyTo(pal[8..]);
-            _curPalV.CopyTo(pal[16..]);
+            b.ExtraStart = rec.Extra.Reserve(extraLen);
+            Span<int> extra = rec.Extra.Slice(b.ExtraStart, extraLen);
+            _warpCandList.AsSpan(0, warpLen).CopyTo(extra);
+            if (palette)
+            {
+                var pal = extra[warpLen..];
+                _curPalY.CopyTo(pal);
+                _curPalU.CopyTo(pal[8..]);
+                _curPalV.CopyTo(pal[16..]);
+            }
+        }
+        if (palette)
+        {
             GetPaletteMapSize(false, out int yw, out int yh);
             GetPaletteMapSize(true, out int uw, out int uh);
+            int ySize = _paletteSizeY > 0 ? yw * yh : 0, uvSize = _paletteSizeUv > 0 ? uw * uh : 0;
+            b.MapStart = rec.Maps.Reserve(ySize + uvSize);
+            Span<byte> maps = rec.Maps.Slice(b.MapStart, ySize + uvSize);
             if (_paletteSizeY > 0)
-                CopyMapRows(_colorMapY, rec.AddMap(yw * yh), yw, yh, toMap: false);
+                CopyMapRows(_colorMapY, maps[..ySize], yw, yh, toMap: false);
             if (_paletteSizeUv > 0)
-                CopyMapRows(_colorMapUv, rec.AddMap(uw * uh), uw, uh, toMap: false);
+                CopyMapRows(_colorMapUv, maps[ySize..], uw, uh, toMap: false);
         }
     }
 
@@ -390,12 +402,12 @@ internal sealed class Av1TileDecoder
         int extra = b.ExtraStart;
         if (_isInter && _numWarpSamples > 0)
         {
-            rec.Extra.AsSpan(extra, _numWarpSamples * 4).CopyTo(_warpCandList);
+            rec.Extra.Slice(extra, _numWarpSamples * 4).CopyTo(_warpCandList);
             extra += _numWarpSamples * 4;
         }
         if (_paletteSizeY > 0 || _paletteSizeUv > 0)
         {
-            var pal = rec.Extra.AsSpan(extra, 24);
+            var pal = rec.Extra.Slice(extra, 24);
             pal[..8].CopyTo(_curPalY);
             pal.Slice(8, 8).CopyTo(_curPalU);
             pal.Slice(16, 8).CopyTo(_curPalV);
@@ -404,11 +416,11 @@ internal sealed class Av1TileDecoder
             int map = b.MapStart;
             if (_paletteSizeY > 0)
             {
-                CopyMapRows(_colorMapY, rec.Maps.AsSpan(map, yw * yh), yw, yh, toMap: true);
+                CopyMapRows(_colorMapY, rec.Maps.Slice(map, yw * yh), yw, yh, toMap: true);
                 map += yw * yh;
             }
             if (_paletteSizeUv > 0)
-                CopyMapRows(_colorMapUv, rec.Maps.AsSpan(map, uw * uh), uw, uh, toMap: true);
+                CopyMapRows(_colorMapUv, rec.Maps.Slice(map, uw * uh), uw, uh, toMap: true);
         }
     }
 
@@ -439,39 +451,39 @@ internal sealed class Av1TileDecoder
         }
     }
 
-    // Parse mode: the transform block's coefficients go to the records instead of the reconstruction.
+    // Parse mode: the transform block's coefficients go to the records instead of the reconstruction, as varints of
+    // their zigzag-coded values in scan order up to the end of block (Av1TileRecords.Coeffs).
     private void StoreCoeffs(int txSz, int eob)
     {
         var rec = _records!;
-        ref TxRecord t = ref rec.AddTx();
+        ref TxRecord t = ref rec.Txs[rec.Txs.Reserve(1)];
         t.Eob = eob;
         t.TxType = (byte)_planeTxType;
-        t.CoeffStart = rec.CoeffCount;
+        t.CoeffCount = 0;
         if (eob == 0)
-        {
-            t.CoeffCount = 0;
             return;
-        }
-        if (eob == 1)
-        {
-            // DecodeCoeffs' DC-only path sets quant[0] alone.
-            rec.AddCoeffs(1)[0] = _quant[0] << 10;
-            t.CoeffCount = 1;
-            return;
-        }
-        ushort[] scan = GetScan(txSz, _planeTxType);
-        Span<int> dst = rec.AddCoeffs(eob);
+        // A level is below 2^20 (DecodeCoeffs masks it), so a zigzag value below 2^21 takes at most 3 varint bytes.
+        int start = rec.Coeffs.Reserve(3 * eob);
+        Span<byte> dst = rec.Coeffs.Slice(start, 3 * eob);
+        ushort[] scan = eob == 1 ? DcScan : GetScan(txSz, _planeTxType); // the DC-only path sets quant[0] alone
         int n = 0;
         for (int c = 0; c < eob; c++)
         {
-            int pos = scan[c];
-            int v = _quant[pos];
-            if (v != 0)
-                dst[n++] = (v << 10) | pos;
+            int v = _quant[scan[c]];
+            uint z = (uint)((v << 1) ^ (v >> 31));
+            while (z >= 0x80)
+            {
+                dst[n++] = (byte)(z | 0x80);
+                z >>= 7;
+            }
+            dst[n++] = (byte)z;
         }
-        rec.CoeffCount -= eob - n;
+        rec.Coeffs.Unreserve(3 * eob - n);
+        t.CoeffStart = start;
         t.CoeffCount = n;
     }
+
+    private static readonly ushort[] DcScan = [0];
 
     // Recon mode: the next transform block's coefficients, back into _quant as DecodeCoeffs leaves them.
     private int LoadCoeffs(int txSz)
@@ -482,18 +494,30 @@ internal sealed class Av1TileDecoder
         int eob = t.Eob;
         if (eob == 0)
             return 0;
-        ReadOnlySpan<int> src = rec.Coeffs.AsSpan(t.CoeffStart, t.CoeffCount);
-        if (eob == 1)
+        ReadOnlySpan<byte> src = rec.Coeffs.Slice(t.CoeffStart, t.CoeffCount);
+        if (eob > 1)
         {
-            _quant[0] = src[0] >> 10;
-            return 1;
+            int segEob = txSz is Av1Constants.Tx16x64 or Av1Constants.Tx64x16
+                ? 512
+                : Math.Min(1024, Av1Constants.TxWidth[txSz] * Av1Constants.TxHeight[txSz]);
+            _quant.AsSpan(0, segEob).Clear();
         }
-        int segEob = txSz is Av1Constants.Tx16x64 or Av1Constants.Tx64x16
-            ? 512
-            : Math.Min(1024, Av1Constants.TxWidth[txSz] * Av1Constants.TxHeight[txSz]);
-        _quant.AsSpan(0, segEob).Clear();
-        foreach (int packed in src)
-            _quant[packed & 1023] = packed >> 10;
+        ushort[] scan = eob == 1 ? DcScan : GetScan(txSz, _planeTxType);
+        int n = 0;
+        for (int c = 0; c < eob; c++)
+        {
+            uint z = 0;
+            int bits = 0;
+            byte by;
+            do
+            {
+                by = src[n++];
+                z |= (uint)(by & 0x7F) << bits;
+                bits += 7;
+            } while (by >= 0x80);
+            if (z != 0)
+                _quant[scan[c]] = (int)(z >> 1) ^ -(int)(z & 1);
+        }
         return eob;
     }
 
