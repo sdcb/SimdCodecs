@@ -18,6 +18,21 @@ internal static class Av1LoopRestoration
     private const int SgrprojRecipBits = 12;
     private const int FilterBits = 7;
 
+    /// <summary>
+    /// Whether <see cref="Apply"/> may write over the CDEF output: every restored plane's units are at least a stripe
+    /// high, so a stripe is one row of units and reads no row another unit of the stripe has written.
+    /// </summary>
+    internal static bool CanRunInPlace(Av1SequenceHeader seq, Av1FrameHeader fh)
+    {
+        for (int plane = 0; plane < seq.NumPlanes; plane++)
+        {
+            int subY = plane == 0 ? 0 : seq.SubsamplingY;
+            if (fh.FrameRestorationType[plane] != Av1Constants.RestoreNone && fh.LoopRestorationSize[plane] < (64 >> subY))
+                return false;
+        }
+        return true;
+    }
+
     internal static void Apply(
         Av1SequenceHeader seq,
         Av1FrameHeader fh,
@@ -27,9 +42,19 @@ internal static class Av1LoopRestoration
         ushort[][] cdefPlanes,
         ushort[][] dstPlanes)
     {
+        // In place (dstPlanes is cdefPlanes) when the caller has the deblocked frame apart: every unit reads its
+        // source from a copy (BuildSource) except its own CDEF samples, which it reads before it writes them, and
+        // the four columns a unit's source takes from its left neighbour are kept from before that neighbour was
+        // filtered. Stripes read only their own rows of CDEF output, the rows beyond from the deblocked frame.
         int numPlanes = seq.NumPlanes;
-        for (int p = 0; p < numPlanes; p++)
-            cdefPlanes[p].AsSpan(0, pic.PlaneLengths[p]).CopyTo(dstPlanes[p]);
+        bool inPlace = ReferenceEquals(cdefPlanes, dstPlanes);
+        if (inPlace && (ReferenceEquals(deblockPlanes, cdefPlanes) || !CanRunInPlace(seq, fh)))
+            throw new InvalidOperationException("In-place loop restoration needs the deblocked frame apart.");
+        if (!inPlace)
+        {
+            for (int p = 0; p < numPlanes; p++)
+                cdefPlanes[p].AsSpan(0, pic.PlaneLengths[p]).CopyTo(dstPlanes[p]);
+        }
 
         if (!fh.UsesLr)
             return;
@@ -69,6 +94,7 @@ internal static class Av1LoopRestoration
             int sgrAbLen = (stripeH + 2) * (maxBlockW + 2);
             int sgrFLen = stripeH * maxBlockW;
             int srcLen = (stripeH + 6) * (maxBlockW + 8);
+            int leftLen = (stripeH + 6) * 4;
             int capturedPlane = plane;
 
             if (maxStripe >= 4)
@@ -83,14 +109,15 @@ internal static class Av1LoopRestoration
                         sgrB: ArrayPool<int>.Shared.Rent(sgrAbLen),
                         sgrF0: ArrayPool<int>.Shared.Rent(sgrFLen),
                         sgrF1: ArrayPool<int>.Shared.Rent(sgrFLen),
-                        src: ArrayPool<ushort>.Shared.Rent(srcLen)),
+                        src: ArrayPool<ushort>.Shared.Rent(srcLen),
+                        left: ArrayPool<ushort>.Shared.Rent(leftLen)),
                     (stripeNum, _, scratch) =>
                     {
                         ProcessStripe(
                             st, capturedPlane, bitDepth, interRound0, interRound1,
                             unitSize, unitRows, unitCols, planeW, planeH, planeEndX, planeEndY,
                             stride, deblock, cdef, dst, stripeH, stripeOffset, stripeNum,
-                            scratch.wienerInter, scratch.sgrA, scratch.sgrB, scratch.sgrF0, scratch.sgrF1, scratch.src);
+                            scratch.wienerInter, scratch.sgrA, scratch.sgrB, scratch.sgrF0, scratch.sgrF1, scratch.src, scratch.left);
                         return scratch;
                     },
                     scratch =>
@@ -101,6 +128,7 @@ internal static class Av1LoopRestoration
                         ArrayPool<int>.Shared.Return(scratch.sgrF0);
                         ArrayPool<int>.Shared.Return(scratch.sgrF1);
                         ArrayPool<ushort>.Shared.Return(scratch.src);
+                        ArrayPool<ushort>.Shared.Return(scratch.left);
                     });
             }
             else
@@ -111,6 +139,7 @@ internal static class Av1LoopRestoration
                 var sgrF0 = ArrayPool<int>.Shared.Rent(sgrFLen);
                 var sgrF1 = ArrayPool<int>.Shared.Rent(sgrFLen);
                 var src = ArrayPool<ushort>.Shared.Rent(srcLen);
+                var left = ArrayPool<ushort>.Shared.Rent(leftLen);
                 try
                 {
                     for (int stripeNum = 0; stripeNum < maxStripe; stripeNum++)
@@ -119,7 +148,7 @@ internal static class Av1LoopRestoration
                             st, capturedPlane, bitDepth, interRound0, interRound1,
                             unitSize, unitRows, unitCols, planeW, planeH, planeEndX, planeEndY,
                             stride, deblock, cdef, dst, stripeH, stripeOffset, stripeNum,
-                            wienerInter, sgrA, sgrB, sgrF0, sgrF1, src);
+                            wienerInter, sgrA, sgrB, sgrF0, sgrF1, src, left);
                     }
                 }
                 finally
@@ -130,6 +159,7 @@ internal static class Av1LoopRestoration
                     ArrayPool<int>.Shared.Return(sgrF0);
                     ArrayPool<int>.Shared.Return(sgrF1);
                     ArrayPool<ushort>.Shared.Return(src);
+                    ArrayPool<ushort>.Shared.Return(left);
                 }
             }
         }
@@ -139,8 +169,9 @@ internal static class Av1LoopRestoration
         Av1FrameState st, int plane, int bitDepth, int interRound0, int interRound1,
         int unitSize, int unitRows, int unitCols, int planeW, int planeH, int planeEndX, int planeEndY,
         int stride, ushort[] deblock, ushort[] cdef, ushort[] dst, int stripeH, int stripeOffset, int stripeNum,
-        int[] wienerInter, int[] sgrA, int[] sgrB, int[] sgrF0, int[] sgrF1, ushort[] src)
+        int[] wienerInter, int[] sgrA, int[] sgrB, int[] sgrF0, int[] sgrF1, ushort[] src, ushort[] left)
     {
+        bool inPlace = ReferenceEquals(cdef, dst);
         int stripeStartY = stripeNum * stripeH - stripeOffset;
         int stripeEndY = stripeStartY + stripeH - 1;
         int yStart = Math.Max(0, stripeStartY);
@@ -155,6 +186,7 @@ internal static class Av1LoopRestoration
             int nextUnitY = unitRow == unitRows - 1 ? planeH : (unitRow + 1) * unitSize - stripeOffset;
             int y1 = Math.Min(yEnd, nextUnitY);
             int h = y1 - y0;
+            bool leftKept = false; // left holds the CDEF samples of the last four columns of the unit to the left
 
             for (int uc = 0; uc < unitCols; uc++)
             {
@@ -165,11 +197,27 @@ internal static class Av1LoopRestoration
 
                 int uIdx = unitRow * unitCols + uc;
                 int rType = st.LrType[plane][uIdx];
-                if (rType == Av1Constants.RestoreNone) continue;
-
                 if (rType != Av1Constants.RestoreWiener && rType != Av1Constants.RestoreSgrproj)
+                {
+                    leftKept = false; // left unfiltered: its CDEF samples are still in the plane
                     continue;
+                }
                 BuildSource(deblock, cdef, stride, x0, y0, w, h, stripeStartY, stripeEndY, planeEndX, planeEndY, src);
+                if (inPlace)
+                {
+                    // Source columns 0-3 are the left unit's last four, filtered by now: put back what it read. Then keep
+                    // this unit's last four (source columns w .. w + 3) for the unit to its right.
+                    int srcStride = w + 8;
+                    if (w < 4)
+                        throw new InvalidDataException("AV1 loop restoration unit narrower than four samples.");
+                    for (int r = 0; r < h + 6; r++)
+                    {
+                        if (leftKept)
+                            left.AsSpan(r * 4, 4).CopyTo(src.AsSpan(r * srcStride, 4));
+                        src.AsSpan(r * srcStride + w, 4).CopyTo(left.AsSpan(r * 4, 4));
+                    }
+                    leftKept = true;
+                }
                 if (rType == Av1Constants.RestoreWiener)
                 {
                     ApplyWiener(

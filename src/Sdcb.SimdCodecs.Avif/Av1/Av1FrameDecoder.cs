@@ -395,8 +395,17 @@ internal static class Av1FrameDecoder
             ushort[][] finalPlanes = upCdef;
             if (runLr)
             {
-                rentedFinal = RentLike(pic);
-                finalPlanes = rentedFinal;
+                // In place over the CDEF output when the deblocked frame is apart (the restoration reads it beyond
+                // each stripe) and no stripe holds two rows of units; otherwise into a frame of its own.
+                if (!ReferenceEquals(upDeblock, upCdef) && Av1LoopRestoration.CanRunInPlace(seq, fh))
+                {
+                    finalPlanes = upCdef;
+                }
+                else
+                {
+                    rentedFinal = RentLike(pic);
+                    finalPlanes = rentedFinal;
+                }
                 Av1LoopRestoration.Apply(seq, fh, pic, state, upDeblock, upCdef, finalPlanes);
             }
 
