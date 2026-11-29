@@ -108,6 +108,25 @@ internal static class Av1Transform
         int colMax = (1 << (colClampRange - 1)) - 1;
         bool rectScale = Math.Abs(log2W - log2H) == 1;
 
+        // 8-bit content in 8x8 and 16x16 DCT / ADST blocks: the 16-bit-lane kernels, which dequantize as they load (same
+        // output, see Av1Transform8Bit). They read the whole block; with eob 1 only quant[0] is written (the coefficient
+        // decoder leaves the rest as the last block had it), so a lone DC takes the paths below.
+        if (eob > 1 && bitDepth == 8 && !lossless && txType <= Av1Constants.AdstAdst)
+        {
+            if (txSz == Av1Constants.Tx8x8 && Av1Transform8Bit.Supports8x8)
+            {
+                Av1Transform8Bit.Reconstruct8x8(GetRowTransformKind(txType, false), GetColTransformKind(txType, false),
+                    quant, dcQ, acQ, qm, planeBuf, stride, x, y);
+                return;
+            }
+            if (txSz == Av1Constants.Tx16x16 && Av1Transform8Bit.Supports16x16)
+            {
+                Av1Transform8Bit.Reconstruct16x16(GetRowTransformKind(txType, false), GetColTransformKind(txType, false),
+                    quant, dcQ, acQ, qm, planeBuf, stride, x, y);
+                return;
+            }
+        }
+
         int activeRows = 0;
         if (eob == 1)
         {
