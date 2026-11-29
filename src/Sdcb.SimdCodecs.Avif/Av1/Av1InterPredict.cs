@@ -343,7 +343,10 @@ internal sealed partial class Av1InterPredict
     /// </summary>
     private bool TryCopyIntegerBlock(int plane, int refIdx, int startX, int startY, int stepX, int stepY, int x, int y, int w, int h)
     {
-        if (stepX != 1024 || stepY != 1024 || ((startX | startY) & 1023) != 0)
+        // Positions are in 1/1024 sample with the 1/32 rounding offset of §7.11.3.3 in the low bits; the filter phase
+        // is bits 6..9 (the interpolation reads (p >> 6) & SubpelMask), so phase 0 in both directions is an integer
+        // vector whatever the low six bits hold.
+        if (stepX != 1024 || stepY != 1024 || ((startX | startY) & (Av1Constants.SubpelMask << 6)) != 0)
             return false;
         var slot = _session.RefFrames[refIdx];
         if (!slot.Valid || slot.Picture is null)
