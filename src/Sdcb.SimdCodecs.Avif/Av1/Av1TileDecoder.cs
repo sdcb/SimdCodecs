@@ -1,5 +1,7 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace Sdcb.SimdCodecs.Avif.Av1;
 
@@ -10,20 +12,6 @@ namespace Sdcb.SimdCodecs.Avif.Av1;
 internal sealed class Av1TileDecoder
 {
     private static readonly byte[] CoeffBaseCtxOffset = BuildCoeffBaseCtxOffset();
-
-    private static readonly int[,,] SigRefDiffOffset =
-    {
-        { { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 2 }, { 2, 0 } },
-        { { 0, 1 }, { 1, 0 }, { 0, 2 }, { 0, 3 }, { 0, 4 } },
-        { { 0, 1 }, { 1, 0 }, { 2, 0 }, { 3, 0 }, { 4, 0 } },
-    };
-
-    private static readonly int[,,] MagRefOffsetWithTxClass =
-    {
-        { { 0, 1 }, { 1, 0 }, { 1, 1 } },
-        { { 0, 1 }, { 1, 0 }, { 0, 2 } },
-        { { 0, 1 }, { 1, 0 }, { 2, 0 } },
-    };
 
     private static readonly int[] CoeffBasePosCtxOffset = [26, 31, 36]; // SIG_COEF_CONTEXTS_2D = 26
 
@@ -1411,18 +1399,14 @@ internal sealed class Av1TileDecoder
         int cSub = col >> subX;
         int bdR = subBlockMiRow >> subY;
         int bdC = subBlockMiCol >> subX;
+        // The parse pass already stored the loop-filter transform sizes.
+        int lfW = _mode != Av1TileMode.Recon ? Math.Min(stepX, lfCols - cSub) : 0;
+        int lfH = Math.Min(stepY, lfRows - rSub);
         for (int i = 0; i < stepY; i++)
         {
-            int bdOff = (bdR + i + 1) * BdStride + (bdC + 1);
-            bool rowIn = (rSub + i) < lfRows;
-            int lfOff = (rSub + i) * lfCols + cSub;
-            for (int j = 0; j < stepX; j++)
-            {
-                // The parse pass already stored the loop-filter transform sizes.
-                if (rowIn && cSub + j < lfCols && _mode != Av1TileMode.Recon)
-                    lfTx[lfOff + j] = (byte)txSz;
-                bdArr[bdOff + j] = true;
-            }
+            if (i < lfH && lfW > 0)
+                lfTx.AsSpan((rSub + i) * lfCols + cSub, lfW).Fill((byte)txSz);
+            bdArr.AsSpan((bdR + i + 1) * BdStride + (bdC + 1), stepX).Fill(true);
         }
     }
 
@@ -1504,13 +1488,7 @@ internal sealed class Av1TileDecoder
         if (allZero != 0)
         {
             if (plane == 0)
-            {
-                int jEnd = Math.Min(h4, _st.MiRows - y4);
-                int iEnd = Math.Min(w4, _st.MiCols - x4);
-                for (int j = 0; j < jEnd; j++)
-                    for (int i = 0; i < iEnd; i++)
-                        _txTypes[(y4 + j) * _st.MiCols + (x4 + i)] = Av1Constants.DctDct;
-            }
+                FillTxTypes(x4, y4, txSz, Av1Constants.DctDct);
         }
         else
         {
@@ -1629,7 +1607,7 @@ internal sealed class Av1TileDecoder
                         }
                     }
                     quant[pos] = level;
-                    lv[row * lvStride + col] = (byte)(level > 15 ? 15 : level);
+                    lv[row * lvStride + col] = LevelByteTable[level]; // level <= 3 + 4 * 3
                 }
 
                 // The coefficient loops run in methods of their own: inside this large method the JIT ran out of inlining
@@ -1640,11 +1618,7 @@ internal sealed class Av1TileDecoder
                 if (eob > info.Length || info.Length > quant.Length || lvLength > lv.Length
                     || (cbBaseOff + 42) * 5 > _cdf.CoeffBase.Length || (brBaseOff + 21) * 5 > _cdf.CoeffBr.Length)
                     throw new InvalidDataException("AV1 coefficient block exceeds the decoder's buffers.");
-                int step = txClass == Av1Constants.TxClassVert ? lvStride : 1;
-                if (txClass == Av1Constants.TxClass2D)
-                    DecodeBaseLevels(ref sym, eob, info, lvStride, lvStride + 1, 2, 2 * lvStride, quant, lv, _cdf.CoeffBase, cbBaseOff, _cdf.CoeffBr, brBaseOff, lvLength);
-                else
-                    DecodeBaseLevels(ref sym, eob, info, lvStride, 2 * step, 3 * step, 4 * step, quant, lv, _cdf.CoeffBase, cbBaseOff, _cdf.CoeffBr, brBaseOff, lvLength);
+                DecodeBaseLevels(ref sym, txClass, bwl, eob, info, quant, lv, _cdf.CoeffBase, cbBaseOff, _cdf.CoeffBr, brBaseOff);
                 culLevel = DecodeSignsAndGolomb(ref sym, eob, info, plane, ptype, x4, y4, w4, h4, ref dcCategory);
                 culLevel = Math.Min(63, culLevel);
             }
@@ -1652,16 +1626,10 @@ internal sealed class Av1TileDecoder
 
         byte culB = (byte)culLevel;
         byte dcB = (byte)dcCategory;
-        for (int i = 0; i < w4; i++)
-        {
-            _aboveLevelContext[plane][x4 + i] = culB;
-            _aboveDcContext[plane][x4 + i] = dcB;
-        }
-        for (int i = 0; i < h4; i++)
-        {
-            _leftLevelContext[plane][y4 + i] = culB;
-            _leftDcContext[plane][y4 + i] = dcB;
-        }
+        FillContext(_aboveLevelContext[plane], x4, w4, culB);
+        FillContext(_aboveDcContext[plane], x4, w4, dcB);
+        FillContext(_leftLevelContext[plane], y4, h4, culB);
+        FillContext(_leftDcContext[plane], y4, h4, dcB);
         return eob;
     }
 
@@ -1671,17 +1639,24 @@ internal sealed class Av1TileDecoder
     // (the buffers start zeroed, and a zero store leaves them so), and a level needs no clamp before it goes into
     // _levels: coeff_base gives at most 3 and four coeff_br symbols at most 12 more.
 
-    /// <summary>min(v, 3) for a level v in [0, 15].</summary>
-    private static ReadOnlySpan<byte> Min3Table => [0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3];
+    /// <summary>
+    /// The byte _levels holds for a level v in [0, 15]: min(v, 3) in bits 0-3 and v in bits 4-7. A sum of five such
+    /// bytes has the sum of the five min(v, 3) (at most 15) in its low four bits, and a sum of three has the sum of the
+    /// three levels from bit 4 up (their low bits add up to at most 9), so the coeff_base magnitude is a mask and the
+    /// coeff_br one a shift, with no lookup per neighbour.
+    /// </summary>
+    private static ReadOnlySpan<byte> LevelByteTable =>
+        [0x00, 0x11, 0x22, 0x33, 0x43, 0x53, 0x63, 0x73, 0x83, 0x93, 0xA3, 0xB3, 0xC3, 0xD3, 0xE3, 0xF3];
 
     /// <summary>min((mag + 1) &gt;&gt; 1, 4) for mag in [0, 15] (§8.3.2 get_coeff_base_ctx).</summary>
     private static ReadOnlySpan<byte> MagCtxTable => [0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 
-    /// <summary>min((sum + 1) &gt;&gt; 1, 6) for a sum of three levels in [0, 45] (the coeff_br magnitude).</summary>
+    /// <summary>min((sum + 1) &gt;&gt; 1, 6) for a sum of three levels in [0, 45] (the coeff_br magnitude), padded to 64.</summary>
     private static ReadOnlySpan<byte> BrMagTable =>
     [
         0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
-        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
     ];
 
     /// <summary>
@@ -1727,49 +1702,139 @@ internal sealed class Av1TileDecoder
         return t;
     }
 
+    // The coefficient loop is instantiated per class and _levels stride, so the five neighbour offsets are constants
+    // (x64 has too few registers to keep them beside the decoder state and the loop's pointers), and per CDF update
+    // mode, so that test leaves the loop. The type arguments are structs: the JIT compiles each instantiation apart.
+    private interface IStride { nint S { get; } }
+    private readonly struct Stride8 : IStride { public nint S => 8; }
+    private readonly struct Stride12 : IStride { public nint S => 12; }
+    private readonly struct Stride20 : IStride { public nint S => 20; }
+    private readonly struct Stride36 : IStride { public nint S => 36; }
+
+    /// <summary>Offsets from a position in _levels of its context neighbours after (0, 1), by class; the first two and (0, 1) form the coeff_br magnitude.</summary>
+    private interface ICoeffShape { nint N1 { get; } nint N2 { get; } nint N3 { get; } nint N4 { get; } }
+
+    private readonly struct Shape2D<T> : ICoeffShape where T : struct, IStride
+    {
+        public nint N1 => default(T).S;
+        public nint N2 => default(T).S + 1;
+        public nint N3 => 2;
+        public nint N4 => 2 * default(T).S;
+    }
+
+    private readonly struct ShapeVert<T> : ICoeffShape where T : struct, IStride
+    {
+        public nint N1 => default(T).S;
+        public nint N2 => 2 * default(T).S;
+        public nint N3 => 3 * default(T).S;
+        public nint N4 => 4 * default(T).S;
+    }
+
+    private readonly struct ShapeHoriz<T> : ICoeffShape where T : struct, IStride
+    {
+        public nint N1 => default(T).S;
+        public nint N2 => 2;
+        public nint N3 => 3;
+        public nint N4 => 4;
+    }
+
+    private interface IFlag { bool On { get; } }
+    private readonly struct FlagOn : IFlag { public bool On => true; }
+    private readonly struct FlagOff : IFlag { public bool On => false; }
+
     /// <summary>
-    /// coeff_base and coeff_br for scan indices eob - 2 .. 0 (§5.11.39) into quant and levels. The neighbours whose
-    /// levels form the context sit at offsets 1, n1, n2, n3, n4 from a position in levels (by class); the first three
-    /// form the coeff_br magnitude. Static, with the decoder state in locals, so the symbol chain stays in registers.
+    /// coeff_base and coeff_br for scan indices eob - 2 .. 0 (§5.11.39) into quant and levels, for a block of class
+    /// txClass whose _levels rows are (1 &lt;&lt; bwl) + 4 bytes apart.
+    /// </summary>
+    private static void DecodeBaseLevels(ref Av1SymbolDecoder d, int txClass, int bwl, int eob, uint[] info, int[] quant,
+        byte[] levels, ushort[] cbCdf, int cbOff, ushort[] brCdf, int brOff)
+    {
+        if (d._disableCdfUpdate)
+            DecodeBaseLevels<FlagOff>(ref d, txClass, bwl, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff);
+        else
+            DecodeBaseLevels<FlagOn>(ref d, txClass, bwl, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff);
+    }
+
+    private static void DecodeBaseLevels<TU>(ref Av1SymbolDecoder d, int txClass, int bwl, int eob, uint[] info, int[] quant,
+        byte[] levels, ushort[] cbCdf, int cbOff, ushort[] brCdf, int brOff) where TU : struct, IFlag
+    {
+        if (txClass == Av1Constants.TxClass2D)
+        {
+            switch (bwl)
+            {
+                case 2: DecodeBaseLevels<Shape2D<Stride8>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+                case 3: DecodeBaseLevels<Shape2D<Stride12>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+                case 4: DecodeBaseLevels<Shape2D<Stride20>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+                default: DecodeBaseLevels<Shape2D<Stride36>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+            }
+        }
+        else if (txClass == Av1Constants.TxClassVert)
+        {
+            // One-dimensional transforms are at most 16 wide.
+            switch (bwl)
+            {
+                case 2: DecodeBaseLevels<ShapeVert<Stride8>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+                case 3: DecodeBaseLevels<ShapeVert<Stride12>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+                default: DecodeBaseLevels<ShapeVert<Stride20>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+            }
+        }
+        else
+        {
+            switch (bwl)
+            {
+                case 2: DecodeBaseLevels<ShapeHoriz<Stride8>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+                case 3: DecodeBaseLevels<ShapeHoriz<Stride12>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+                default: DecodeBaseLevels<ShapeHoriz<Stride20>, TU>(ref d, eob, info, quant, levels, cbCdf, cbOff, brCdf, brOff); break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The loop itself. Static, with the decoder state in locals updated by an inlined Symbol4, so the symbol chain
+    /// stays in registers.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void DecodeBaseLevels(ref Av1SymbolDecoder d, int eob, uint[] info, int n1, int n2, int n3, int n4,
-        int[] quant, byte[] levels, ushort[] cbCdf, int cbOff, ushort[] brCdf, int brOff, int lvLength)
+    private static void DecodeBaseLevels<TS, TU>(ref Av1SymbolDecoder d, int eob, uint[] info, int[] quant, byte[] levels,
+        ushort[] cbCdf, int cbOff, ushort[] brCdf, int brOff) where TS : struct, ICoeffShape where TU : struct, IFlag
     {
         // Range proof for the unchecked accesses: c < eob <= info.Length; a position's pos is below info.Length <=
-        // quant.Length and its levels offset o has every neighbour o + max(n1..n4) + 1 below lvLength <= levels.Length
-        // (the callers check both, with lvLength = (adjH + 4) * (adjW + 4)); coeff_base contexts stay below 42 and
-        // coeff_br contexts below 21 entries past cbOff / brOff, which the callers check against the tables.
+        // quant.Length and its levels offset o has every neighbour o + max(N1..N4) + 1 below (adjH + 4) * (adjW + 4)
+        // <= levels.Length, the stride being adjW + 4 (DecodeCoeffs checks these and picks TS by the same adjusted
+        // size); coeff_base contexts stay below 42 and coeff_br contexts below 21 entries past cbOff / brOff, which
+        // DecodeCoeffs checks against the tables. The three lookup tables cover every index: a masked magnitude is
+        // below 16, a masked coeff_br sum below 64, a level at most 3 + 4 * 3.
         ulong dif = d._dif;
         int range = d._symbolRange, cnt = d._cnt, bytePos = d._bytePos;
-        bool update = !d._disableCdfUpdate;
         ref uint inf = ref MemoryMarshal.GetArrayDataReference(info);
         ref int q = ref MemoryMarshal.GetArrayDataReference(quant);
         ref byte lv = ref MemoryMarshal.GetArrayDataReference(levels);
         ref ushort cb = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cbCdf), (nint)(cbOff * 5));
         ref ushort br = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(brCdf), (nint)(brOff * 5));
+        ref byte magCtx = ref MemoryMarshal.GetReference(MagCtxTable);
+        ref byte brMag = ref MemoryMarshal.GetReference(BrMagTable);
+        ref byte levelByte = ref MemoryMarshal.GetReference(LevelByteTable);
 
         for (int c = eob - 2; c >= 0; c--)
         {
             uint e = Unsafe.Add(ref inf, (nint)c);
             ref byte l = ref Unsafe.Add(ref lv, (nint)((e >> 10) & 2047));
-            int mag = Min3Table[Unsafe.Add(ref l, 1)] + Min3Table[Unsafe.Add(ref l, (nint)n1)] + Min3Table[Unsafe.Add(ref l, (nint)n2)]
-                    + Min3Table[Unsafe.Add(ref l, (nint)n3)] + Min3Table[Unsafe.Add(ref l, (nint)n4)];
-            int baseCtx = (MagCtxTable[mag] + (int)((e >> 21) & 63)) & ~((int)e >> 31);
-            int level = Av1SymbolDecoder.Symbol4(ref d, ref dif, ref range, ref cnt, ref bytePos, update, ref Unsafe.Add(ref cb, (nint)(baseCtx * 5)));
+            int sum3 = Unsafe.Add(ref l, 1) + Unsafe.Add(ref l, default(TS).N1) + Unsafe.Add(ref l, default(TS).N2);
+            int sum5 = sum3 + Unsafe.Add(ref l, default(TS).N3) + Unsafe.Add(ref l, default(TS).N4);
+            int baseCtx = (Unsafe.Add(ref magCtx, (nint)(sum5 & 15)) + (int)((e >> 21) & 63)) & ~((int)e >> 31);
+            int level = Av1SymbolDecoder.Symbol4(ref d, ref dif, ref range, ref cnt, ref bytePos, default(TU).On, ref Unsafe.Add(ref cb, (nint)(baseCtx * 5)));
             if (level > 2)
             {
-                int brCtx = BrMagTable[Unsafe.Add(ref l, 1) + Unsafe.Add(ref l, (nint)n1) + Unsafe.Add(ref l, (nint)n2)] + (int)((e >> 27) & 15);
+                int brCtx = Unsafe.Add(ref brMag, (nint)((sum3 >> 4) & 63)) + (int)((e >> 27) & 15);
                 ref ushort brc = ref Unsafe.Add(ref br, (nint)(brCtx * 5));
                 for (int idx = 0; idx < 4; idx++)
                 {
-                    int b = Av1SymbolDecoder.Symbol4(ref d, ref dif, ref range, ref cnt, ref bytePos, update, ref brc);
+                    int b = Av1SymbolDecoder.Symbol4(ref d, ref dif, ref range, ref cnt, ref bytePos, default(TU).On, ref brc);
                     level += b;
                     if (b < 3) break;
                 }
             }
             Unsafe.Add(ref q, (nint)(e & 1023)) = level;
-            l = (byte)level;
+            l = Unsafe.Add(ref levelByte, (nint)level);
         }
 
         d._dif = dif;
@@ -1837,98 +1902,136 @@ internal sealed class Av1TileDecoder
 
     private int GetAllZeroCtx(int plane, int txSz, int x4, int y4, int w4, int h4)
     {
-        int maxX4 = plane > 0 ? (_fh.MiCols >> _seq.SubsamplingX) : _fh.MiCols;
-        int maxY4 = plane > 0 ? (_fh.MiRows >> _seq.SubsamplingY) : _fh.MiRows;
         int w = Av1Constants.TxWidth[txSz];
         int h = Av1Constants.TxHeight[txSz];
         int bsize = GetPlaneResidualSize(_miSize, plane);
         int bw = Av1Constants.BlockWidth[bsize];
         int bh = Av1Constants.BlockHeight[bsize];
+        if (plane == 0 && bw == w && bh == h)
+            return 0;
+        int maxX4 = plane > 0 ? (_fh.MiCols >> _seq.SubsamplingX) : _fh.MiCols;
+        int maxY4 = plane > 0 ? (_fh.MiRows >> _seq.SubsamplingY) : _fh.MiRows;
+        int nx = Math.Min(w4, maxX4 - x4), ny = Math.Min(h4, maxY4 - y4);
 
         if (plane == 0)
         {
-            if (bw == w && bh == h) return 0;
-            int top = 0, left = 0;
-            for (int k = 0; k < w4 && x4 + k < maxX4; k++)
-                top = Math.Max(top, _aboveLevelContext[0][x4 + k]);
-            for (int k = 0; k < h4 && y4 + k < maxY4; k++)
-                left = Math.Max(left, _leftLevelContext[0][y4 + k]);
-            if (top == 0 && left == 0) return 1;
-            if (top == 0 || left == 0) return 2 + (Math.Max(top, left) > 3 ? 1 : 0);
-            if (Math.Max(top, left) <= 3) return 4;
-            if (Math.Min(top, left) <= 3) return 5;
+            // Of the largest level above and to the left only three things matter: whether it is 0, and whether it exceeds 3.
+            bool topNz, topBig, leftNz, leftBig;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<byte> top = LoadContext(_aboveLevelContext[0], x4, nx);
+                Vector128<byte> left = LoadContext(_leftLevelContext[0], y4, ny);
+                topNz = top != Vector128<byte>.Zero;
+                leftNz = left != Vector128<byte>.Zero;
+                topBig = Vector128.GreaterThanAny(top, Vector128.Create((byte)3));
+                leftBig = Vector128.GreaterThanAny(left, Vector128.Create((byte)3));
+            }
+            else
+            {
+                int top = 0, left = 0;
+                for (int k = 0; k < nx; k++)
+                    top = Math.Max(top, _aboveLevelContext[0][x4 + k]);
+                for (int k = 0; k < ny; k++)
+                    left = Math.Max(left, _leftLevelContext[0][y4 + k]);
+                topNz = top != 0;
+                leftNz = left != 0;
+                topBig = top > 3;
+                leftBig = left > 3;
+            }
+            if (!topNz && !leftNz) return 1;
+            if (!topNz || !leftNz) return 2 + (topBig || leftBig ? 1 : 0);
+            if (!topBig && !leftBig) return 4;
+            if (!topBig || !leftBig) return 5;
             return 6;
         }
 
-        int above = 0, leftC = 0;
-        for (int i = 0; i < w4 && x4 + i < maxX4; i++)
-            above |= _aboveLevelContext[plane][x4 + i] | _aboveDcContext[plane][x4 + i];
-        for (int i = 0; i < h4 && y4 + i < maxY4; i++)
-            leftC |= _leftLevelContext[plane][y4 + i] | _leftDcContext[plane][y4 + i];
-        int ctx = (above != 0 ? 1 : 0) + (leftC != 0 ? 1 : 0) + 7;
+        bool above, leftC;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            above = (LoadContext(_aboveLevelContext[plane], x4, nx) | LoadContext(_aboveDcContext[plane], x4, nx)) != Vector128<byte>.Zero;
+            leftC = (LoadContext(_leftLevelContext[plane], y4, ny) | LoadContext(_leftDcContext[plane], y4, ny)) != Vector128<byte>.Zero;
+        }
+        else
+        {
+            int a = 0, l = 0;
+            for (int i = 0; i < nx; i++)
+                a |= _aboveLevelContext[plane][x4 + i] | _aboveDcContext[plane][x4 + i];
+            for (int i = 0; i < ny; i++)
+                l |= _leftLevelContext[plane][y4 + i] | _leftDcContext[plane][y4 + i];
+            above = a != 0;
+            leftC = l != 0;
+        }
+        int ctx = (above ? 1 : 0) + (leftC ? 1 : 0) + 7;
         if (bw * bh > w * h) ctx += 3;
         return ctx;
     }
 
-    private int GetCoeffBaseCtx(int txSz, int txClass, int bwl, int width, int height, int pos)
+    /// <summary>
+    /// The first n (at most 16) entries of a context array from off, the other lanes zero. Every context array has 32
+    /// entries past the plane's width (or height) in 4x4 units, and off lies inside the plane, so the 16-byte load
+    /// stays in the array; checked anyway.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> LoadContext(byte[] ctx, int off, int n)
     {
-        int row = pos >> bwl;
-        int col = pos - (row << bwl);
-        int mag = 0;
-        for (int idx = 0; idx < 5; idx++)
-        {
-            int rr = row + SigRefDiffOffset[txClass, idx, 0];
-            int rc = col + SigRefDiffOffset[txClass, idx, 1];
-            if ((uint)rr < (uint)height && (uint)rc < (uint)width)
-                mag += Math.Min(Math.Abs(_quant[(rr << bwl) + rc]), 3);
-        }
-        int ctx = Math.Min((mag + 1) >> 1, 4);
-        if (txClass == Av1Constants.TxClass2D)
-        {
-            if (row == 0 && col == 0) return 0;
-            return ctx + CoeffBaseCtxOffset[(txSz * 5 + Math.Min(row, 4)) * 5 + Math.Min(col, 4)];
-        }
-        int pIdx = txClass == Av1Constants.TxClassVert ? row : col;
-        return ctx + CoeffBasePosCtxOffset[Math.Min(pIdx, 2)];
+        if ((uint)off > (uint)(ctx.Length - 16))
+            throw new InvalidDataException("AV1 transform block outside the coefficient context.");
+        Vector128<byte> v = Vector128.LoadUnsafe(ref MemoryMarshal.GetArrayDataReference(ctx), (nuint)off);
+        return v & Vector128.LessThan(Vector128.Create((byte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector128.Create((byte)n));
     }
 
-    private int GetCoeffBrCtx(int txClass, int bwl, int width, int height, int pos)
+    /// <summary>Sets ctx[off .. off + n) to v for a transform dimension n in 4x4 units (1, 2, 4, 8 or 16); in range as in <see cref="LoadContext"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void FillContext(byte[] ctx, int off, int n, byte v)
     {
-        int row = pos >> bwl;
-        int col = pos - (row << bwl);
-        int mag = 0;
-        for (int idx = 0; idx < 3; idx++)
+        if ((uint)off > (uint)(ctx.Length - 16))
+            throw new InvalidDataException("AV1 transform block outside the coefficient context.");
+        ref byte p = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(ctx), (nint)off);
+        ulong r = v * 0x0101010101010101UL;
+        switch (n)
         {
-            int rr = row + MagRefOffsetWithTxClass[txClass, idx, 0];
-            int rc = col + MagRefOffsetWithTxClass[txClass, idx, 1];
-            if ((uint)rr < (uint)height && (uint)rc < (uint)width)
-                mag += Math.Min(_quant[(rr << bwl) + rc], 15);
+            case 1: p = v; break;
+            case 2: Unsafe.WriteUnaligned(ref p, (ushort)r); break;
+            case 4: Unsafe.WriteUnaligned(ref p, (uint)r); break;
+            case 8: Unsafe.WriteUnaligned(ref p, r); break;
+            default:
+                Unsafe.WriteUnaligned(ref p, r);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref p, 8), r);
+                break;
         }
-        mag = Math.Min((mag + 1) >> 1, 6);
-        if (pos == 0) return mag;
-        if (txClass == Av1Constants.TxClass2D)
-            return mag + (row < 2 && col < 2 ? 7 : 14);
-        if (txClass == Av1Constants.TxClassHoriz)
-            return mag + (col == 0 ? 7 : 14);
-        return mag + (row == 0 ? 7 : 14);
     }
 
     private int GetDcSignCtx(int plane, int x4, int y4, int w4, int h4)
     {
         int maxX4 = plane > 0 ? (_fh.MiCols >> _seq.SubsamplingX) : _fh.MiCols;
         int maxY4 = plane > 0 ? (_fh.MiRows >> _seq.SubsamplingY) : _fh.MiRows;
+        int nx = Math.Min(w4, maxX4 - x4), ny = Math.Min(h4, maxY4 - y4);
         int dcSign = 0;
-        for (int k = 0; k < w4 && x4 + k < maxX4; k++)
+        if (Vector128.IsHardwareAccelerated)
         {
-            int s = _aboveDcContext[plane][x4 + k];
-            if (s == 1) dcSign--;
-            else if (s == 2) dcSign++;
+            // A DC category is 0, 1 (negative) or 2 (positive).
+            Vector128<byte> a = LoadContext(_aboveDcContext[plane], x4, nx);
+            Vector128<byte> l = LoadContext(_leftDcContext[plane], y4, ny);
+            Vector128<byte> one = Vector128.Create((byte)1), two = Vector128.Create((byte)2);
+            dcSign = BitOperations.PopCount(Vector128.Equals(a, two).ExtractMostSignificantBits())
+                + BitOperations.PopCount(Vector128.Equals(l, two).ExtractMostSignificantBits())
+                - BitOperations.PopCount(Vector128.Equals(a, one).ExtractMostSignificantBits())
+                - BitOperations.PopCount(Vector128.Equals(l, one).ExtractMostSignificantBits());
         }
-        for (int k = 0; k < h4 && y4 + k < maxY4; k++)
+        else
         {
-            int s = _leftDcContext[plane][y4 + k];
-            if (s == 1) dcSign--;
-            else if (s == 2) dcSign++;
+            for (int k = 0; k < nx; k++)
+            {
+                int s = _aboveDcContext[plane][x4 + k];
+                if (s == 1) dcSign--;
+                else if (s == 2) dcSign++;
+            }
+            for (int k = 0; k < ny; k++)
+            {
+                int s = _leftDcContext[plane][y4 + k];
+                if (s == 1) dcSign--;
+                else if (s == 2) dcSign++;
+            }
         }
         return dcSign < 0 ? 1 : dcSign > 0 ? 2 : 0;
     }
@@ -1998,13 +2101,15 @@ internal sealed class Av1TileDecoder
             txType = Av1Constants.DctDct;
         }
 
-        int w4 = Av1Constants.TxWidth[txSz] >> 2;
-        int h4 = Av1Constants.TxHeight[txSz] >> 2;
-        int jEnd = Math.Min(h4, _st.MiRows - y4);
-        int iEnd = Math.Min(w4, _st.MiCols - x4);
+        FillTxTypes(x4, y4, txSz, (byte)txType);
+    }
+
+    private void FillTxTypes(int x4, int y4, int txSz, byte txType)
+    {
+        int jEnd = Math.Min(Av1Constants.TxHeight[txSz] >> 2, _st.MiRows - y4);
+        int iEnd = Math.Min(Av1Constants.TxWidth[txSz] >> 2, _st.MiCols - x4);
         for (int j = 0; j < jEnd; j++)
-            for (int i = 0; i < iEnd; i++)
-                _txTypes[(y4 + j) * _st.MiCols + (x4 + i)] = (byte)txType;
+            _txTypes.AsSpan((y4 + j) * _st.MiCols + x4, iEnd).Fill(txType);
     }
 
     private int ComputeTxType(int plane, int txSz, int x4, int y4)

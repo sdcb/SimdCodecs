@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace Sdcb.SimdCodecs.Avif.Av1;
 
@@ -174,18 +175,7 @@ internal ref struct Av1SymbolDecoder
         Renormalize();
 
         if (!_disableCdfUpdate)
-        {
-            int count = Unsafe.Add(ref r0, 4);
-            int rate = 5 + (count >> 4); // 3 + (count>>4) + min(log2(4), 2) = 5 + (count>>4)
-            int a0 = r0;
-            int a1 = Unsafe.Add(ref r0, 1);
-            int a2 = Unsafe.Add(ref r0, 2);
-            r0 = sym == 0 ? (ushort)(a0 + ((32768 - a0) >> rate)) : (ushort)(a0 - (a0 >> rate));
-            Unsafe.Add(ref r0, 1) = sym <= 1 ? (ushort)(a1 + ((32768 - a1) >> rate)) : (ushort)(a1 - (a1 >> rate));
-            Unsafe.Add(ref r0, 2) = sym <= 2 ? (ushort)(a2 + ((32768 - a2) >> rate)) : (ushort)(a2 - (a2 >> rate));
-            if (count < 32)
-                Unsafe.Add(ref r0, 4) = (ushort)(count + 1);
-        }
+            UpdateCdf4(ref r0, sym); // rate 3 + (count >> 4) + min(log2(4), 2)
 
         return sym;
     }
@@ -262,22 +252,52 @@ internal ref struct Av1SymbolDecoder
         cnt = ct;
 
         if (update)
-        {
-            int count = Unsafe.Add(ref r0, 4);
-            int rate = 5 + (count >> 4);
-            int a0 = r0;
-            int a1 = Unsafe.Add(ref r0, 1);
-            int a2 = Unsafe.Add(ref r0, 2);
-            int m0 = -sym >> 31, m1 = (1 - sym) >> 31, m2 = (2 - sym) >> 31;
-            int up0 = a0 + ((32768 - a0) >> rate), down0 = a0 - (a0 >> rate);
-            int up1 = a1 + ((32768 - a1) >> rate), down1 = a1 - (a1 >> rate);
-            int up2 = a2 + ((32768 - a2) >> rate), down2 = a2 - (a2 >> rate);
-            r0 = (ushort)(up0 ^ ((up0 ^ down0) & m0));
-            Unsafe.Add(ref r0, 1) = (ushort)(up1 ^ ((up1 ^ down1) & m1));
-            Unsafe.Add(ref r0, 2) = (ushort)(up2 ^ ((up2 ^ down2) & m2));
-            Unsafe.Add(ref r0, 4) = (ushort)(count + ((count - 32) >>> 31));
-        }
+            UpdateCdf4(ref r0, sym);
         return sym;
+    }
+
+    /// <summary>
+    /// The adaptation of a 4-symbol CDF [p0, p1, p2, 32768, count] after symbol sym (§8.2.6), without a branch on sym.
+    /// The vector form updates the four probabilities in one register (the fourth, 32768, moves up by 0), leaving the
+    /// general-purpose registers to the decoder state of the loop it is inlined into.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void UpdateCdf4(ref ushort r0, int sym)
+    {
+        int count = Unsafe.Add(ref r0, 4);
+        int rate = 5 + (count >> 4);
+        if (Vector128.IsHardwareAccelerated)
+            UpdateCdf4Vector(ref r0, sym, rate);
+        else
+            UpdateCdf4Scalar(ref r0, sym, rate);
+        Unsafe.Add(ref r0, 4) = (ushort)(count + ((count - 32) >>> 31));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void UpdateCdf4Vector(ref ushort r0, int sym, int rate)
+    {
+        // Lane i moves toward 32768 when i >= sym and toward 0 below; lanes 4-7 are not stored.
+        Vector128<ushort> c = Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<ushort, byte>(ref r0))).AsUInt16();
+        Vector128<ushort> up = c + Vector128.ShiftRightLogical(Vector128.Create((ushort)32768) - c, rate);
+        Vector128<ushort> down = c - Vector128.ShiftRightLogical(c, rate);
+        Vector128<short> below = Vector128.LessThan(Vector128.Create((short)0, 1, 2, 3, 4, 5, 6, 7), Vector128.Create((short)sym));
+        Vector128<ushort> r = Vector128.ConditionalSelect(below.AsUInt16(), down, up);
+        Unsafe.WriteUnaligned(ref Unsafe.As<ushort, byte>(ref r0), r.AsUInt64().ToScalar());
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void UpdateCdf4Scalar(ref ushort r0, int sym, int rate)
+    {
+        int a0 = r0;
+        int a1 = Unsafe.Add(ref r0, 1);
+        int a2 = Unsafe.Add(ref r0, 2);
+        int m0 = -sym >> 31, m1 = (1 - sym) >> 31, m2 = (2 - sym) >> 31;
+        int up0 = a0 + ((32768 - a0) >> rate), down0 = a0 - (a0 >> rate);
+        int up1 = a1 + ((32768 - a1) >> rate), down1 = a1 - (a1 >> rate);
+        int up2 = a2 + ((32768 - a2) >> rate), down2 = a2 - (a2 >> rate);
+        r0 = (ushort)(up0 ^ ((up0 ^ down0) & m0));
+        Unsafe.Add(ref r0, 1) = (ushort)(up1 ^ ((up1 ^ down1) & m1));
+        Unsafe.Add(ref r0, 2) = (ushort)(up2 ^ ((up2 ^ down2) & m2));
     }
 
     /// <summary>
