@@ -22,10 +22,11 @@ const string Usage = """
                                    stage timers inside tile decoding (AVIF_STAGE_TIMERS=1; 1T unless --multi)
       memory [--fixtures RE]       peak memory of one decode, ours vs libavif[dav1d], 1T and MT (a fresh process per cell)
       baseline [git-ref]           build git-ref's (default HEAD) Avif package into .cache/baseline for 'ab'
-      ab [--reps N] [--fixtures RE] [--multi] [--anim] [--stage CASE]
+      ab [--reps N] [--fixtures RE] [--multi] [--anim] [--stage CASE] [--gcstats]
                                    same-process A/B: the baseline vs the working tree (1T unless --multi;
                                    --anim: every frame of the animated fixtures; --stage -lpf etc.: also time
-                                   each side with that ablation case and report the stage's own cost)
+                                   each side with that ablation case and report the stage's own cost;
+                                   --gcstats: each side's gen2 collections per rep, GC pause and page faults)
       [--filter ...] [BDN args]    BenchmarkDotNet (AvifDecodeBenchmarks)
     """;
 
@@ -81,7 +82,7 @@ switch (command)
         return 0;
     case "ab":
         return BenchRunner.Ab(Select(args.Contains("--anim") ? AvifInputs.AnimFixtures : AvifInputs.StillFixtures),
-            int.TryParse(Opt("--reps"), out int abReps) ? abReps : 7, args.Contains("--multi"), args.Contains("--anim"), Opt("--stage"));
+            int.TryParse(Opt("--reps"), out int abReps) ? abReps : 7, args.Contains("--multi"), args.Contains("--anim"), Opt("--stage"), args.Contains("--gcstats"));
     case "help":
         Console.WriteLine(Usage);
         return 0;

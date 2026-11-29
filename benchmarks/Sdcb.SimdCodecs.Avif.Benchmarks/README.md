@@ -18,8 +18,10 @@ The same-process A/B used for every optimisation (see the repository's `benchmar
 
 ```bash
 dotnet run --project benchmarks/Sdcb.SimdCodecs.Avif.Benchmarks -c Release -- baseline HEAD      # build the commit to compare against
-dotnet run --project benchmarks/Sdcb.SimdCodecs.Avif.Benchmarks -c Release -- ab [--multi] [--anim]
+dotnet run --project benchmarks/Sdcb.SimdCodecs.Avif.Benchmarks -c Release -- ab [--multi] [--anim] [--stage CASE] [--gcstats]
 ```
+
+Both sides are warmed up with up to 32 alternating decodes each (30 s per fixture at most) before the timed reps, so neither side is timed while its once-per-decode code is still waiting for tier-up.
 
 Peak memory, ours vs libavif[dav1d] (a fresh child process per fixture, decoder and thread count; private commit above a warmed-up baseline, output buffer included on both sides):
 

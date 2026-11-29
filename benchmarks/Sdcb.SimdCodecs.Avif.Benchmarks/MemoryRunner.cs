@@ -109,6 +109,15 @@ internal static partial class MemoryRunner
             File.WriteAllText("/proc/self/clear_refs", "5");
     }
 
+    /// <summary>The process's page faults so far (Windows; 0 elsewhere).</summary>
+    internal static long PageFaults()
+    {
+        if (!OperatingSystem.IsWindows())
+            return 0;
+        var c = new ProcessMemoryCounters { Cb = (uint)Marshal.SizeOf<ProcessMemoryCounters>() };
+        return GetProcessMemoryInfo(GetCurrentProcess(), ref c, c.Cb) ? c.PageFaultCount : 0;
+    }
+
     /// <summary>(current, peak) bytes: private commit on Windows, resident set on Linux.</summary>
     private static (long Current, long Peak) Read()
     {

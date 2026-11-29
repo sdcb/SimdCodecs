@@ -15,7 +15,7 @@ baseline 3acdea1 + ab [--multi] [--anim]   (the kernel commits together; each on
 ## Summary
 
 - **Single core against libavif[dav1d]:** 1.50x to 2.22x its time on stills (was 1.55x to 2.56x), mangrove 1.86x -> 1.60x, ui 2.56x -> 2.14x, teatro 2.09x -> 1.86x; animations 0.97x (10-bit fuji, now faster than dav1d on one core), 2.00x and 2.22x (was 1.00x, 2.20x, 2.66x).
-- **The kernel commits, same process against 3acdea1 (byte-identical output):** single core 0.86x (mangrove), 0.90x (ui), 0.92x (teatro) on 8-bit stills and 0.95x to 0.99x on the others (only deblocking is shared with 10 / 12 bits); animations 0.92x to 1.00x.
+- **The kernel commits, same process against 3acdea1 (byte-identical output):** single core 0.86x (mangrove), 0.90x (ui), 0.92x (teatro) on 8-bit stills and 0.95x to 0.99x on the others (only deblocking is shared with 10 / 12 bits); 16 threads 0.89x (mangrove) and 0.93x (teatro); animations 0.92x to 1.00x.
 - **On 16 threads:** grids at 0.29x to 0.38x dav1d's time, the 10-bit alpha photo 0.77x and night 0.91x; the other single-item images 1.26x to 1.74x (was 1.31x to 1.91x); the fuji animation 0.83x.
 - **Peak memory of 8-bit content** fell by a quarter to over a third with byte planes (3acdea1): mangrove 402 / 361 -> 304 / 299 MB (1T / 16T, dav1d 268 / 273), teatro 150 / 158 -> 110 / 116, ui 119 / 119 -> 95 / 94, fuji lossless 66 / 98 -> 54 / 91, the mandelbrot animation 58 / 55 -> 39 / 40, the screen animation 73 / 75 -> 46 / 42. 10- and 12-bit content is unchanged.
 
@@ -44,15 +44,15 @@ perf-photo-night-3840x2160-grain-10b.avif        390.3     385.6   0.988
 perf-photo-carter-3840x2560-p2-12b-422.avif      454.1     432.9   0.953
 perf-photo-fuji-2560x1440-alpha-10b.avif         166.7     158.5   0.951
 
-16T                                               A ms      B ms     B/A
-perf-photo-mangrove-8192x6144-grid-8b.avif       378.2     126.5   0.335
-perf-photo-almsee-4096x3072-grid-10b.avif         78.2      74.0   0.947
-perf-photo-teatro-4096x2632-tiles-svt.avif        47.5      45.1   0.949
-perf-photo-fuji-2560x1440-lossless-444.avif      134.5     137.0   1.019
-perf-screen-ui-3840x2160-444-8b.avif              32.6      31.7   0.973
-perf-photo-night-3840x2160-grain-10b.avif         99.0      98.1   0.990
-perf-photo-carter-3840x2560-p2-12b-422.avif      104.5     104.8   1.003
-perf-photo-fuji-2560x1440-alpha-10b.avif          45.2      43.1   0.953
+16T, rerun with the warmed-up harness (below)     A ms      B ms     B/A
+perf-photo-mangrove-8192x6144-grid-8b.avif       132.6     118.2   0.891
+perf-photo-almsee-4096x3072-grid-10b.avif         76.2      76.9   1.009
+perf-photo-teatro-4096x2632-tiles-svt.avif        50.9      47.4   0.931
+perf-photo-fuji-2560x1440-lossless-444.avif      163.1     161.7   0.992
+perf-screen-ui-3840x2160-444-8b.avif              37.2      35.7   0.960
+perf-photo-night-3840x2160-grain-10b.avif        120.9     118.3   0.978
+perf-photo-carter-3840x2560-p2-12b-422.avif      118.2     116.7   0.988
+perf-photo-fuji-2560x1440-alpha-10b.avif          48.7      46.5   0.956
 
 animations 1T, DOTNET_TieredPGO=0                 A ms      B ms     B/A
 anim-photo-fuji-1920x1080-30f-10b.avif           499.9     499.5   0.999
@@ -65,7 +65,7 @@ anim-mandelbrot-1280x720-60f-inter.avif          775.6     766.2   0.988
 anim-screen-testsrc2-1280x720-24f-444.avif       189.6     182.9   0.965
 ```
 
-Mangrove's 16-thread 0.34 is the harness artifact seen in the last rounds (two decoders with 400 MB of planes each in one process; one side runs at about 380 ms, and which side varies from run to run), not a speed-up: read mangrove on 16 threads from the multi-core table, where it has ranged from 160 to 200 ms between runs of this machine. The 10- and 12-bit stills share only the deblocking change; their 0.95-0.99 is within this session's noise of about ±5% on whole decodes.
+The first 16-thread run gave mangrove 0.34 (A 378 ms, B 127), as in the last two rounds. That was not a speed-up but the harness: `ab` warmed each side up with one decode, and code that runs once per decode waits 30 calls for tier-up, so which side was still partly unoptimised depended on background-JIT timing (an A/A run gave B/A from 0.39 to 2.3 by process, with GC counts, pauses and page faults alike on both sides; 41 reps or `DOTNET_TieredCompilation=0` gave 0.99 to 1.01). `ab` now runs up to 32 untimed alternating decodes per side first (A/A afterwards: 0.95 to 1.04 on every still over three 16-thread runs, 0.99 to 1.02 on one core and on the animations), and the 16-thread table above is the rerun: mangrove 0.89. The other rows of the rerun matched the first run within noise. The multi-core table's own warm-up is still a single decode, which is likely why its mangrove figure has wandered between 160 and 200 ms while the warmed-up A/B times it at 118 to 132. The 10- and 12-bit stills share only the deblocking change; their 0.95-0.99 is within this session's noise of about ±5% on whole decodes.
 
 ## Single core (pinned to CPU 2, one thread on every decoder)
 

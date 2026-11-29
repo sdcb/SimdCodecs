@@ -222,9 +222,11 @@ internal static class BenchRunner
     /// Same-process A/B against the built baseline (<see cref="Baseline"/>): both decode each fixture to RGBA through
     /// the public <c>TryDecodeInto</c>, their outputs must match byte for byte before anything is timed, and the
     /// repetitions alternate A, B so drift hits both alike. With <paramref name="anim"/>, each rep decodes every frame
-    /// of an animated fixture through the public frame reader, and every frame must match.
+    /// of an animated fixture through the public frame reader, and every frame must match. Both sides are warmed up
+    /// before timing (<see cref="AbWarmupDecodes"/>). With <paramref name="gcStats"/>, each side's gen2 collections per
+    /// rep, median GC pause and median page faults per decode follow the times.
     /// </summary>
-    internal static int Ab(string[] fixtures, int reps, bool multiCore, bool anim = false, string? stage = null)
+    internal static int Ab(string[] fixtures, int reps, bool multiCore, bool anim = false, string? stage = null, bool gcStats = false)
     {
         AvifAblation stageFlags = AvifAblation.None;
         if (stage is not null)
@@ -251,9 +253,10 @@ internal static class BenchRunner
         Console.WriteLine(MachineHeader());
         Console.WriteLine($"A = baseline {Baseline.Description}; B = working tree");
         Console.WriteLine($"A/B ({(multiCore ? $"{Environment.ProcessorCount}T" : "1T CPU 2")}; median of {reps} alternating reps, ms):");
-        Console.WriteLine(stage is null
+        Console.WriteLine((stage is null
             ? $"{"fixture",-44} {"A ms",9} {"B ms",9} {"B/A",7}"
-            : $"{"fixture",-44} {"A ms",9} {"B ms",9} {"B/A",7} {"A " + stage[1..],9} {"B " + stage[1..],9} {"B/A",7}");
+            : $"{"fixture",-44} {"A ms",9} {"B ms",9} {"B/A",7} {"A " + stage[1..],9} {"B " + stage[1..],9} {"B/A",7}")
+            + (gcStats ? $" {"A gen2",7} {"A gc ms",8} {"A faults",9} {"B gen2",7} {"B gc ms",8} {"B faults",9}" : ""));
         int failures = 0;
         try
         {
@@ -292,59 +295,67 @@ internal static class BenchRunner
                     continue;
                 }
 
+                // Warm-up, alternating: see AbWarmupDecodes.
+                var warm = Stopwatch.StartNew();
+                for (int i = 0; i < AbWarmupDecodes && (i == 0 || warm.Elapsed < AbWarmupBudget); i++)
+                {
+                    decodeA();
+                    decodeB();
+                }
+
                 var ta = new List<double>(reps);
                 var tb = new List<double>(reps);
                 // With a stage: per rep, each side's time without the stage too; the stage's cost is the median of the
                 // per-rep differences (drift between neighbouring runs cancels).
                 var sa = new List<double>(reps);
                 var sb = new List<double>(reps);
+                var ga = new GcTally();
+                var gb = new GcTally();
+                double Time(Action decode, GcTally? tally)
+                {
+                    int gen2 = GC.CollectionCount(2);
+                    TimeSpan pause = GC.GetTotalPauseDuration();
+                    long faults = gcStats ? MemoryRunner.PageFaults() : 0;
+                    var sw = Stopwatch.StartNew();
+                    decode();
+                    double ms = sw.Elapsed.TotalMilliseconds;
+                    if (gcStats)
+                        tally?.Add(GC.CollectionCount(2) - gen2, (GC.GetTotalPauseDuration() - pause).TotalMilliseconds, MemoryRunner.PageFaults() - faults);
+                    return ms;
+                }
                 for (int i = 0; i < reps; i++)
                 {
-                    var sw = Stopwatch.StartNew();
-                    decodeA();
-                    double fa = sw.Elapsed.TotalMilliseconds;
+                    double fa = Time(decodeA, ga);
                     ta.Add(fa);
                     if (stage is not null)
                     {
                         Baseline.SetAblation(stageFlags);
-                        try
-                        {
-                            sw.Restart();
-                            decodeA();
-                            sa.Add(fa - sw.Elapsed.TotalMilliseconds);
-                        }
+                        try { sa.Add(fa - Time(decodeA, null)); }
                         finally { Baseline.SetAblation(AvifAblation.None); }
                     }
-                    sw.Restart();
-                    decodeB();
-                    double fb = sw.Elapsed.TotalMilliseconds;
+                    double fb = Time(decodeB, gb);
                     tb.Add(fb);
                     if (stage is not null)
                     {
                         AvifDiagnostics.Ablation = stageFlags;
-                        try
-                        {
-                            sw.Restart();
-                            decodeB();
-                            sb.Add(fb - sw.Elapsed.TotalMilliseconds);
-                        }
+                        try { sb.Add(fb - Time(decodeB, null)); }
                         finally { AvifDiagnostics.Ablation = AvifAblation.None; }
                     }
                 }
                 ta.Sort();
                 tb.Sort();
                 double ma = ta[reps / 2], mb = tb[reps / 2];
-                if (stage is null)
-                {
-                    Console.WriteLine($"{fixture,-44} {ma,9:F1} {mb,9:F1} {mb / ma,7:F3}");
-                }
-                else
+                string line = $"{fixture,-44} {ma,9:F1} {mb,9:F1} {mb / ma,7:F3}";
+                if (stage is not null)
                 {
                     sa.Sort();
                     sb.Sort();
                     double ca = sa[reps / 2], cb = sb[reps / 2];
-                    Console.WriteLine($"{fixture,-44} {ma,9:F1} {mb,9:F1} {mb / ma,7:F3} {ca,9:F1} {cb,9:F1} {cb / ca,7:F3}");
+                    line += $" {ca,9:F1} {cb,9:F1} {cb / ca,7:F3}";
                 }
+                if (gcStats)
+                    line += $" {ga} {gb}";
+                Console.WriteLine(line);
             }
         }
         finally
@@ -358,6 +369,43 @@ internal static class BenchRunner
             }
         }
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Decodes per side before <see cref="Ab"/> times anything, unless <see cref="AbWarmupBudget"/> runs out first.
+    /// Tiered compilation promotes a method after 30 calls, and code that runs once per decode gets there only after as
+    /// many decodes; with a single warm-up decode, which side still ran partly unoptimised code was a matter of
+    /// background-JIT timing: an A/A run of mangrove on 16 threads gave B/A anywhere from 0.39 to 2.3 (one side at
+    /// 130 ms, the other near 300), whereas 41 reps or <c>DOTNET_TieredCompilation=0</c> gave 0.99 to 1.01. GC counts,
+    /// pauses and page faults (<c>--gcstats</c>) were alike on both sides.
+    /// </summary>
+    private const int AbWarmupDecodes = 32;
+
+    /// <summary>Wall-time cap on <see cref="Ab"/>'s warm-up per fixture (both sides), after at least one decode each.</summary>
+    private static readonly TimeSpan AbWarmupBudget = TimeSpan.FromSeconds(30);
+
+    /// <summary>Per-decode GC and paging counts of one side of <see cref="Ab"/>.</summary>
+    private sealed class GcTally
+    {
+        private readonly List<double> _pauses = [];
+        private readonly List<long> _faults = [];
+        private int _gen2;
+
+        internal void Add(int gen2, double pauseMs, long faults)
+        {
+            _gen2 += gen2;
+            _pauses.Add(pauseMs);
+            _faults.Add(faults);
+        }
+
+        public override string ToString()
+        {
+            if (_pauses.Count == 0)
+                return "";
+            _pauses.Sort();
+            _faults.Sort();
+            return $"{_gen2 / (double)_pauses.Count,7:F1} {_pauses[_pauses.Count / 2],8:F1} {_faults[_faults.Count / 2],9}";
+        }
     }
 
     /// <summary>
