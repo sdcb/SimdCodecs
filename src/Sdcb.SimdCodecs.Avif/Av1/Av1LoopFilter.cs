@@ -9,6 +9,45 @@ namespace Sdcb.SimdCodecs.Avif.Av1;
 /// </summary>
 internal static partial class Av1LoopFilter
 {
+    /// <summary>
+    /// What the edge decisions of one frame need, worked out once: the filter level of a block when it depends only on
+    /// its segment, reference frame and mode (no delta LF), and the limits of §7.14.4 per level.
+    /// </summary>
+    private sealed class FrameLevels
+    {
+        /// <summary>Level by [lfIdx][segment * 16 + ref * 2 + modeType] (ref 0 for intra), when <see cref="Table"/>.</summary>
+        internal readonly byte[][] Levels = new byte[4][];
+        internal readonly bool Table;
+        /// <summary>limit | blimit &lt;&lt; 8 | thresh &lt;&lt; 16 per level.</summary>
+        internal readonly int[] Limits = new int[64];
+
+        internal FrameLevels(Av1FrameHeader fh)
+        {
+            Table = !fh.DeltaLfPresent;
+            if (Table)
+            {
+                for (int lfIdx = 0; lfIdx < 4; lfIdx++)
+                {
+                    var t = new byte[Av1Constants.MaxSegments * 16];
+                    for (int seg = 0; seg < Av1Constants.MaxSegments; seg++)
+                        for (int r = 0; r < 8; r++)
+                            for (int m = 0; m < 2; m++)
+                                t[seg * 16 + r * 2 + m] = (byte)Level(fh, lfIdx, seg, 0, r == 0 ? Av1Constants.IntraFrame : r, m);
+                    Levels[lfIdx] = t;
+                }
+            }
+            int shift = fh.LoopFilterSharpness > 4 ? 2 : fh.LoopFilterSharpness > 0 ? 1 : 0;
+            for (int lvl = 1; lvl < 64; lvl++)
+            {
+                int limit = fh.LoopFilterSharpness > 0
+                    ? Av1Constants.Clip3(1, 9 - fh.LoopFilterSharpness, lvl >> shift)
+                    : Math.Max(1, lvl >> shift);
+                int blimit = 2 * (lvl + 2) + limit;
+                Limits[lvl] = limit | blimit << 8 | (lvl >> 4) << 16;
+            }
+        }
+    }
+
     internal static void Apply(Av1SequenceHeader seq, Av1FrameHeader fh, Av1Picture pic, Av1FrameState st)
     {
         if (fh.CodedLossless || fh.AllowIntrabc)
@@ -18,159 +57,210 @@ internal static partial class Av1LoopFilter
 
         int miRows = fh.MiRows;
         int miCols = fh.MiCols;
-        int bitDepth = seq.BitDepth;
+        var levels = new FrameLevels(fh);
 
         for (int plane = 0; plane < seq.NumPlanes; plane++)
         {
             if (plane > 0 && fh.LoopFilterLevel[1 + plane] == 0)
                 continue;
 
-            int subX = plane == 0 ? 0 : seq.SubsamplingX;
-            int subY = plane == 0 ? 0 : seq.SubsamplingY;
-            int rowStep = 1 << subY;
-            int colStep = 1 << subX;
-            ushort[] planeBuf = pic.Planes[plane];
-            int stride = pic.PlaneStrides[plane];
-            byte[] lfTx = st.LoopfilterTxSizes[plane];
-            int lfCols = st.LfTxCols[plane];
+            var e = new PlaneEdges(seq, fh, pic, st, levels, plane);
 
             // Pass 0: vertical edges (rows are independent — each row band writes only horizontal samples on its rows).
+            int rowStep = 1 << e.SubY;
             int rowCount = (miRows + rowStep - 1) / rowStep;
             if (rowCount >= 32)
             {
-                Parallel.For(0, rowCount, AvifDiagnostics.ParallelOptions, rowIdx =>
-                {
-                    int row = rowIdx * rowStep;
-                    FilterVerticalRow(fh, st, planeBuf, stride, lfTx, lfCols, bitDepth, plane, subX, subY, colStep, miCols, row);
-                });
+                Parallel.For(0, rowCount, AvifDiagnostics.ParallelOptions, rowIdx => e.VerticalRow(rowIdx * rowStep));
             }
             else
             {
                 for (int row = 0; row < miRows; row += rowStep)
-                    FilterVerticalRow(fh, st, planeBuf, stride, lfTx, lfCols, bitDepth, plane, subX, subY, colStep, miCols, row);
+                    e.VerticalRow(row);
             }
 
             // Pass 1: horizontal edges (columns are independent — each column writes only vertical samples on its columns).
-            int colCount = (miCols + colStep - 1) / colStep;
-            if (colCount >= 32)
+            // Bands of BandUnits 4-sample columns, each walked row by row, so the edges of one row share cache lines.
+            int bandCols = BandUnits << e.SubX;
+            int bandCount = (miCols + bandCols - 1) / bandCols;
+            if (bandCount >= 2)
             {
-                Parallel.For(0, colCount, AvifDiagnostics.ParallelOptions, colIdx =>
-                {
-                    int col = colIdx * colStep;
-                    FilterHorizontalCol(fh, st, planeBuf, stride, lfTx, lfCols, bitDepth, plane, subX, subY, rowStep, miRows, miCols, col);
-                });
+                Parallel.For(0, bandCount, AvifDiagnostics.ParallelOptions, band => e.HorizontalBand(band * bandCols));
             }
             else
             {
-                for (int col = 0; col < miCols; col += colStep)
-                    FilterHorizontalCol(fh, st, planeBuf, stride, lfTx, lfCols, bitDepth, plane, subX, subY, rowStep, miRows, miCols, col);
+                e.HorizontalBand(0);
             }
         }
     }
 
-    private static void FilterVerticalRow(
-        Av1FrameHeader fh, Av1FrameState st, ushort[] planeBuf, int stride, byte[] lfTx, int lfCols,
-        int bitDepth, int plane, int subX, int subY, int colStep, int miCols, int row)
+    /// <summary>
+    /// The edges of one plane (§7.14.2). Transform blocks tile each row and column and sit at multiples of their own
+    /// size, so the next transform edge after one at x is at x + its width: the loops step from edge to edge instead
+    /// of visiting every 4x4 unit and rejecting the ones inside a transform block, which is the same set of edges.
+    /// </summary>
+    private const int BandUnits = 16;
+
+    private sealed class PlaneEdges
     {
-        int y = row * 4;
-        if (y >= fh.FrameHeight) return;
+        private readonly Av1FrameHeader _fh;
+        private readonly Av1FrameState _st;
+        private readonly FrameLevels _levels;
+        private readonly ushort[] _buf;
+        private readonly byte[] _lfTx;
+        private readonly int _stride, _lfCols, _bitDepth, _plane, _miRows, _miCols, _maxFilter;
+        internal readonly int SubX, SubY;
+        private readonly byte[] _blockW = new byte[Av1Constants.BlockSizes];
+        private readonly byte[] _blockH = new byte[Av1Constants.BlockSizes];
 
-        int adjRow = row | subY;
-        int yP = y >> subY;
-        int txRow = adjRow >> subY;
-
-        for (int col = 0; col < miCols; col += colStep)
+        internal PlaneEdges(Av1SequenceHeader seq, Av1FrameHeader fh, Av1Picture pic, Av1FrameState st, FrameLevels levels, int plane)
         {
-            int x = col * 4;
-            if (x == 0 || x >= fh.FrameWidth) continue;
-
-            int adjCol = col | subX;
-            int prevCol = adjCol - (1 << subX);
-            int xP = x >> subX;
-
-            int txSz = lfTx[txRow * lfCols + (adjCol >> subX)];
-            if ((xP & (Av1Constants.TxWidth[txSz] - 1)) != 0) continue;
-
-            int adjIdx = adjRow * miCols + adjCol;
-            int planeSize = Av1Constants.SubsampledSize(st.MiSizes[adjIdx], subX, subY);
-            bool isBlockEdge = (xP & (Av1Constants.BlockWidth[planeSize] - 1)) == 0;
-            bool skip = st.Skips[adjIdx] != 0;
-            bool isIntra = st.RefFrames[adjIdx * 2] <= Av1Constants.IntraFrame;
-            if (!isBlockEdge && skip && !isIntra)
-                continue;
-
-            int prevTxSz = lfTx[txRow * lfCols + (prevCol >> subX)];
-            int baseSize = Math.Min(Av1Constants.TxWidth[prevTxSz], Av1Constants.TxWidth[txSz]);
-            int filterSize = plane == 0 ? Math.Min(16, baseSize) : Math.Min(8, baseSize);
-
-            int lvl = GetFilterLevel(fh, st, adjRow, adjCol, plane, 0);
-            if (lvl == 0)
-                lvl = GetFilterLevel(fh, st, adjRow, prevCol, plane, 0);
-            if (lvl == 0)
-                continue;
-
-            int shift = fh.LoopFilterSharpness > 4 ? 2 : fh.LoopFilterSharpness > 0 ? 1 : 0;
-            int limit = fh.LoopFilterSharpness > 0
-                ? Av1Constants.Clip3(1, 9 - fh.LoopFilterSharpness, lvl >> shift)
-                : Math.Max(1, lvl >> shift);
-            int blimit = 2 * (lvl + 2) + limit;
-            int thresh = lvl >> 4;
-
-            FilterEdge(planeBuf, stride, bitDepth, plane, xP, yP, limit, blimit, thresh, 1, 0, filterSize);
+            _fh = fh;
+            _st = st;
+            _levels = levels;
+            _plane = plane;
+            SubX = plane == 0 ? 0 : seq.SubsamplingX;
+            SubY = plane == 0 ? 0 : seq.SubsamplingY;
+            _buf = pic.Planes[plane];
+            _stride = pic.PlaneStrides[plane];
+            _lfTx = st.LoopfilterTxSizes[plane];
+            _lfCols = st.LfTxCols[plane];
+            _bitDepth = seq.BitDepth;
+            _miRows = fh.MiRows;
+            _miCols = fh.MiCols;
+            _maxFilter = plane == 0 ? 16 : 8;
+            // The plane block's dimensions (those of get_plane_residual_size wherever it is defined; sizes it leaves
+            // undefined cannot occur at that subsampling).
+            for (int bs = 0; bs < Av1Constants.BlockSizes; bs++)
+            {
+                _blockW[bs] = (byte)Math.Max(4, Av1Constants.BlockWidth[bs] >> SubX);
+                _blockH[bs] = (byte)Math.Max(4, Av1Constants.BlockHeight[bs] >> SubY);
+            }
         }
-    }
 
-    private static void FilterHorizontalCol(
-        Av1FrameHeader fh, Av1FrameState st, ushort[] planeBuf, int stride, byte[] lfTx, int lfCols,
-        int bitDepth, int plane, int subX, int subY, int rowStep, int miRows, int miCols, int col)
-    {
-        int x = col * 4;
-        if (x >= fh.FrameWidth) return;
+        private int Level(int idx, int pass)
+        {
+            if (!_levels.Table)
+                return GetFilterLevel(_fh, _st, idx / _miCols, idx % _miCols, _plane, pass);
+            int lfIdx = _plane == 0 ? pass : _plane + 1;
+            int r = _st.RefFrames[idx * 2];
+            int key;
+            if (r <= Av1Constants.IntraFrame)
+            {
+                key = 0;
+            }
+            else
+            {
+                int mode = _st.YModes[idx];
+                key = r * 2 + ((mode >= Av1Constants.NearestMv && mode != Av1Constants.GlobalMv && mode != Av1Constants.GlobalGlobalMv) ? 1 : 0);
+            }
+            return _levels.Levels[lfIdx][_st.SegmentIds[idx] * 16 + key];
+        }
 
-        int adjCol = col | subX;
-        int xP = x >> subX;
-        int txCol = adjCol >> subX;
-
-        for (int row = 0; row < miRows; row += rowStep)
+        internal void VerticalRow(int row)
         {
             int y = row * 4;
-            if (y == 0 || y >= fh.FrameHeight) continue;
+            if (y >= _fh.FrameHeight) return;
 
-            int adjRow = row | subY;
-            int prevRow = adjRow - (1 << subY);
-            int yP = y >> subY;
-            int txRow = adjRow >> subY;
-            int prevTxRow = prevRow >> subY;
+            int adjRow = row | SubY;
+            int yP = y >> SubY;
+            int txBase = (adjRow >> SubY) * _lfCols;
+            int miBase = adjRow * _miCols;
+            int frameW = _fh.FrameWidth;
+            byte[] lfTx = _lfTx;
 
-            int txSz = lfTx[txRow * lfCols + txCol];
-            if ((yP & (Av1Constants.TxHeight[txSz] - 1)) != 0) continue;
+            int col = 0;
+            while (col < _miCols)
+            {
+                int x = col * 4;
+                if (x >= frameW) break;
+                int adjCol = col | SubX;
+                int txCol = adjCol >> SubX;
+                int txSz = lfTx[txBase + txCol];
+                int txW = Av1Constants.TxWidth[txSz];
+                col += (txW >> 2) << SubX;
+                if (x == 0) continue;
 
-            int adjIdx = adjRow * miCols + adjCol;
-            int planeSize = Av1Constants.SubsampledSize(st.MiSizes[adjIdx], subX, subY);
-            bool isBlockEdge = (yP & (Av1Constants.BlockHeight[planeSize] - 1)) == 0;
-            bool skip = st.Skips[adjIdx] != 0;
-            bool isIntra = st.RefFrames[adjIdx * 2] <= Av1Constants.IntraFrame;
-            if (!isBlockEdge && skip && !isIntra)
-                continue;
+                int xP = x >> SubX;
+                int adjIdx = miBase + adjCol;
+                bool isBlockEdge = (xP & (_blockW[_st.MiSizes[adjIdx]] - 1)) == 0;
+                if (!isBlockEdge && _st.Skips[adjIdx] != 0 && _st.RefFrames[adjIdx * 2] > Av1Constants.IntraFrame)
+                    continue;
 
-            int prevTxSz = lfTx[prevTxRow * lfCols + txCol];
-            int baseSize = Math.Min(Av1Constants.TxHeight[prevTxSz], Av1Constants.TxHeight[txSz]);
-            int filterSize = plane == 0 ? Math.Min(16, baseSize) : Math.Min(8, baseSize);
+                int prevTxSz = lfTx[txBase + txCol - 1];
+                int filterSize = Math.Min(_maxFilter, Math.Min(Av1Constants.TxWidth[prevTxSz], txW));
 
-            int lvl = GetFilterLevel(fh, st, adjRow, adjCol, plane, 1);
-            if (lvl == 0)
-                lvl = GetFilterLevel(fh, st, prevRow, adjCol, plane, 1);
-            if (lvl == 0)
-                continue;
+                int lvl = Level(adjIdx, 0);
+                if (lvl == 0)
+                    lvl = Level(adjIdx - (1 << SubX), 0);
+                if (lvl == 0)
+                    continue;
 
-            int shift = fh.LoopFilterSharpness > 4 ? 2 : fh.LoopFilterSharpness > 0 ? 1 : 0;
-            int limit = fh.LoopFilterSharpness > 0
-                ? Av1Constants.Clip3(1, 9 - fh.LoopFilterSharpness, lvl >> shift)
-                : Math.Max(1, lvl >> shift);
-            int blimit = 2 * (lvl + 2) + limit;
-            int thresh = lvl >> 4;
+                int lim = _levels.Limits[lvl];
+                FilterEdge(_buf, _stride, _bitDepth, _plane, xP, yP, lim & 0xFF, (lim >> 8) & 0xFF, lim >> 16, 1, 0, filterSize);
+            }
+        }
 
-            FilterEdge(planeBuf, stride, bitDepth, plane, xP, yP, limit, blimit, thresh, 0, 1, filterSize);
+        /// <summary>
+        /// The horizontal edges of up to <see cref="BandUnits"/> adjacent 4-sample columns starting at MI column
+        /// <paramref name="col0"/>, in raster order (each column's edges top to bottom, as §7.14.2 orders them).
+        /// </summary>
+        [System.Runtime.CompilerServices.SkipLocalsInit] // nextRow is written for every column before it is read
+        internal void HorizontalBand(int col0)
+        {
+            int colStep = 1 << SubX;
+            int frameW = _fh.FrameWidth;
+            int units = 0;
+            while (units < BandUnits && col0 + units * colStep < _miCols && (col0 + units * colStep) * 4 < frameW)
+                units++;
+            if (units == 0) return;
+
+            // Row (in MI units) of each column's next transform edge.
+            Span<int> nextRow = stackalloc int[BandUnits];
+            nextRow[..units].Clear();
+            int frameH = _fh.FrameHeight;
+            byte[] lfTx = _lfTx;
+            int lfCols = _lfCols;
+            int rowStep = 1 << SubY;
+
+            for (int row = 0; row < _miRows; row += rowStep)
+            {
+                int y = row * 4;
+                if (y >= frameH) break;
+                int adjRow = row | SubY;
+                int txRow = adjRow >> SubY;
+                int yP = y >> SubY;
+                int miBase = adjRow * _miCols;
+
+                for (int u = 0; u < units; u++)
+                {
+                    if (nextRow[u] != row) continue;
+                    int col = col0 + u * colStep;
+                    int adjCol = col | SubX;
+                    int txCol = adjCol >> SubX;
+                    int txSz = lfTx[txRow * lfCols + txCol];
+                    int txH = Av1Constants.TxHeight[txSz];
+                    nextRow[u] = row + ((txH >> 2) << SubY);
+                    if (y == 0) continue;
+
+                    int adjIdx = miBase + adjCol;
+                    bool isBlockEdge = (yP & (_blockH[_st.MiSizes[adjIdx]] - 1)) == 0;
+                    if (!isBlockEdge && _st.Skips[adjIdx] != 0 && _st.RefFrames[adjIdx * 2] > Av1Constants.IntraFrame)
+                        continue;
+
+                    int prevTxSz = lfTx[(txRow - 1) * lfCols + txCol];
+                    int filterSize = Math.Min(_maxFilter, Math.Min(Av1Constants.TxHeight[prevTxSz], txH));
+
+                    int lvl = Level(adjIdx, 1);
+                    if (lvl == 0)
+                        lvl = Level(adjIdx - (_miCols << SubY), 1);
+                    if (lvl == 0)
+                        continue;
+
+                    int lim = _levels.Limits[lvl];
+                    FilterEdge(_buf, _stride, _bitDepth, _plane, col * 4 >> SubX, yP, lim & 0xFF, (lim >> 8) & 0xFF, lim >> 16, 0, 1, filterSize);
+                }
+            }
         }
     }
 
@@ -201,12 +291,19 @@ internal static partial class Av1LoopFilter
     private static int GetFilterLevel(Av1FrameHeader fh, Av1FrameState st, int row, int col, int plane, int pass)
     {
         int idx = row * st.MiCols + col;
-        int segment = st.SegmentIds[idx];
         int lfIdx = plane == 0 ? pass : plane + 1;
         int deltaLf = fh.DeltaLfPresent
             ? st.DeltaLfs[idx * 4 + (fh.DeltaLfMulti ? lfIdx : 0)]
             : 0;
+        int refFrame = st.RefFrames[idx * 2];
+        int mode = st.YModes[idx];
+        int modeType = (mode >= Av1Constants.NearestMv && mode != Av1Constants.GlobalMv && mode != Av1Constants.GlobalGlobalMv) ? 1 : 0;
+        return Level(fh, lfIdx, st.SegmentIds[idx], deltaLf, refFrame, modeType);
+    }
 
+    /// <summary>§7.14.4's filter level of a block from its segment, delta LF, reference frame and mode type.</summary>
+    private static int Level(Av1FrameHeader fh, int lfIdx, int segment, int deltaLf, int refFrame, int modeType)
+    {
         int lvl = Av1Constants.Clip3(0, 63, deltaLf + fh.LoopFilterLevel[lfIdx]);
         int segFeature = Av1Constants.SegLvlAltLfYV + lfIdx;
         if (fh.SegmentationEnabled && fh.FeatureEnabled[segment, segFeature])
@@ -215,17 +312,10 @@ internal static partial class Av1LoopFilter
         if (fh.LoopFilterDeltaEnabled)
         {
             int nShift = lvl >> 5;
-            int refFrame = st.RefFrames[idx * 2];
             if (refFrame <= Av1Constants.IntraFrame)
-            {
                 lvl = Av1Constants.Clip3(0, 63, lvl + (fh.LoopFilterRefDeltas[Av1Constants.IntraFrame] << nShift));
-            }
             else
-            {
-                int mode = st.YModes[idx];
-                int modeType = (mode >= Av1Constants.NearestMv && mode != Av1Constants.GlobalMv && mode != Av1Constants.GlobalGlobalMv) ? 1 : 0;
                 lvl = Av1Constants.Clip3(0, 63, lvl + (fh.LoopFilterRefDeltas[refFrame] << nShift) + (fh.LoopFilterModeDeltas[modeType] << nShift));
-            }
         }
         return lvl;
     }
