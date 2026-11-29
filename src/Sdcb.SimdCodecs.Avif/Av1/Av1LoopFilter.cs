@@ -55,16 +55,26 @@ internal static partial class Av1LoopFilter
         if (fh.LoopFilterLevel[0] == 0 && fh.LoopFilterLevel[1] == 0)
             return;
 
+        var levels = new FrameLevels(fh);
+        if (pic.BytePlanes)
+            ApplyPlanes<byte>(seq, fh, pic, st, levels);
+        else
+            ApplyPlanes<ushort>(seq, fh, pic, st, levels);
+    }
+
+    /// <summary>The two passes over every plane, on samples of type <typeparamref name="T"/> (byte or ushort).</summary>
+    private static void ApplyPlanes<T>(Av1SequenceHeader seq, Av1FrameHeader fh, Av1Picture pic, Av1FrameState st, FrameLevels levels)
+        where T : unmanaged
+    {
         int miRows = fh.MiRows;
         int miCols = fh.MiCols;
-        var levels = new FrameLevels(fh);
 
         for (int plane = 0; plane < seq.NumPlanes; plane++)
         {
             if (plane > 0 && fh.LoopFilterLevel[1 + plane] == 0)
                 continue;
 
-            var e = new PlaneEdges(seq, fh, pic, st, levels, plane);
+            var e = new PlaneEdges<T>(seq, fh, pic, st, levels, plane);
 
             // Pass 0: vertical edges (rows are independent — each row band writes only horizontal samples on its rows).
             int rowStep = 1 << e.SubY;
@@ -101,12 +111,12 @@ internal static partial class Av1LoopFilter
     /// </summary>
     private const int BandUnits = 16;
 
-    private sealed class PlaneEdges
+    private sealed class PlaneEdges<T> where T : unmanaged
     {
         private readonly Av1FrameHeader _fh;
         private readonly Av1FrameState _st;
         private readonly FrameLevels _levels;
-        private readonly ushort[] _buf;
+        private readonly T[] _buf;
         private readonly byte[] _lfTx;
         private readonly int _stride, _lfCols, _bitDepth, _plane, _miRows, _miCols, _maxFilter;
         internal readonly int SubX, SubY;
@@ -121,7 +131,7 @@ internal static partial class Av1LoopFilter
             _plane = plane;
             SubX = plane == 0 ? 0 : seq.SubsamplingX;
             SubY = plane == 0 ? 0 : seq.SubsamplingY;
-            _buf = pic.Planes[plane];
+            _buf = pic.PlanesOf<T>()[plane];
             _stride = pic.PlaneStrides[plane];
             _lfTx = st.LoopfilterTxSizes[plane];
             _lfCols = st.LfTxCols[plane];
@@ -268,9 +278,10 @@ internal static partial class Av1LoopFilter
     /// Filters the four samples of one edge segment: for a vertical edge (dx = 1) rows y .. y + 3 at column x, for a
     /// horizontal edge (dy = 1) columns x .. x + 3 at row y.
     /// </summary>
-    internal static void FilterEdge(
-        ushort[] buf, int stride, int bitDepth, int plane,
+    internal static void FilterEdge<T>(
+        T[] buf, int stride, int bitDepth, int plane,
         int x, int y, int limit, int blimit, int thresh, int dx, int dy, int filterSize)
+        where T : unmanaged
     {
         if (Vector128.IsHardwareAccelerated)
         {
@@ -280,9 +291,10 @@ internal static partial class Av1LoopFilter
         FilterEdgeScalar(buf, stride, bitDepth, plane, x, y, limit, blimit, thresh, dx, dy, filterSize);
     }
 
-    internal static void FilterEdgeScalar(
-        ushort[] buf, int stride, int bitDepth, int plane,
+    internal static void FilterEdgeScalar<T>(
+        T[] buf, int stride, int bitDepth, int plane,
         int x, int y, int limit, int blimit, int thresh, int dx, int dy, int filterSize)
+        where T : unmanaged
     {
         for (int i = 0; i < 4; i++)
             FilterSample(buf, stride, bitDepth, plane, x + i * dy, y + i * dx, limit, blimit, thresh, dx, dy, filterSize);
@@ -320,17 +332,18 @@ internal static partial class Av1LoopFilter
         return lvl;
     }
 
-    private static void FilterSample(
-        ushort[] buf, int stride, int bitDepth, int plane,
+    private static void FilterSample<T>(
+        T[] buf, int stride, int bitDepth, int plane,
         int x, int y, int limit, int blimit, int thresh, int dx, int dy, int filterSize)
+        where T : unmanaged
     {
         int step = dy * stride + dx;
         int pos = y * stride + x;
 
-        int q0 = buf[pos];
-        int q1 = buf[pos + step];
-        int p0 = buf[pos - step];
-        int p1 = buf[pos - step * 2];
+        int q0 = Px.Get(buf[pos]);
+        int q1 = Px.Get(buf[pos + step]);
+        int p0 = Px.Get(buf[pos - step]);
+        int p1 = Px.Get(buf[pos - step * 2]);
 
         int bdShift = bitDepth - 8;
         int limitBd = limit << bdShift;
@@ -351,15 +364,15 @@ internal static partial class Av1LoopFilter
         int p2 = 0, q2 = 0, p3 = 0, q3 = 0;
         if (filterLen >= 6)
         {
-            p2 = buf[pos - step * 3];
-            q2 = buf[pos + step * 2];
+            p2 = Px.Get(buf[pos - step * 3]);
+            q2 = Px.Get(buf[pos + step * 2]);
             if (Math.Abs(p2 - p1) > limitBd || Math.Abs(q2 - q1) > limitBd)
                 return;
         }
         if (filterLen >= 8)
         {
-            p3 = buf[pos - step * 4];
-            q3 = buf[pos + step * 3];
+            p3 = Px.Get(buf[pos - step * 4]);
+            q3 = Px.Get(buf[pos + step * 3]);
             if (Math.Abs(p3 - p2) > limitBd || Math.Abs(q3 - q2) > limitBd)
                 return;
         }
@@ -391,12 +404,12 @@ internal static partial class Av1LoopFilter
         bool flat2 = false;
         if (filterSize >= 16)
         {
-            int p4 = buf[pos - step * 5];
-            int p5 = buf[pos - step * 6];
-            int p6 = buf[pos - step * 7];
-            int q4 = buf[pos + step * 4];
-            int q5 = buf[pos + step * 5];
-            int q6 = buf[pos + step * 6];
+            int p4 = Px.Get(buf[pos - step * 5]);
+            int p5 = Px.Get(buf[pos - step * 6]);
+            int p6 = Px.Get(buf[pos - step * 7]);
+            int q4 = Px.Get(buf[pos + step * 4]);
+            int q5 = Px.Get(buf[pos + step * 5]);
+            int q6 = Px.Get(buf[pos + step * 6]);
             flat2 = Math.Abs(p4 - p0) <= flatThresh &&
                     Math.Abs(q4 - q0) <= flatThresh &&
                     Math.Abs(p5 - p0) <= flatThresh &&
@@ -409,7 +422,8 @@ internal static partial class Av1LoopFilter
         WideFilter(buf, pos, step, plane, log2Size);
     }
 
-    private static void NarrowFilter(ushort[] buf, int pos, int step, int bitDepth, bool hev, int p1, int p0, int q0, int q1)
+    private static void NarrowFilter<T>(T[] buf, int pos, int step, int bitDepth, bool hev, int p1, int p0, int q0, int q1)
+        where T : unmanaged
     {
         int half = 1 << (bitDepth - 1);
         int min = -half;
@@ -425,18 +439,19 @@ internal static partial class Av1LoopFilter
         int filter1 = Av1Constants.Clip3(min, max, filter + 4) >> 3;
         int filter2 = Av1Constants.Clip3(min, max, filter + 3) >> 3;
 
-        buf[pos] = (ushort)(Av1Constants.Clip3(min, max, qs0 - filter1) + half);
-        buf[pos - step] = (ushort)(Av1Constants.Clip3(min, max, ps0 + filter2) + half);
+        buf[pos] = Px.Make<T>(Av1Constants.Clip3(min, max, qs0 - filter1) + half);
+        buf[pos - step] = Px.Make<T>(Av1Constants.Clip3(min, max, ps0 + filter2) + half);
 
         if (!hev)
         {
             int f = Av1Constants.Round2(filter1, 1);
-            buf[pos + step] = (ushort)(Av1Constants.Clip3(min, max, qs1 - f) + half);
-            buf[pos - step * 2] = (ushort)(Av1Constants.Clip3(min, max, ps1 + f) + half);
+            buf[pos + step] = Px.Make<T>(Av1Constants.Clip3(min, max, qs1 - f) + half);
+            buf[pos - step * 2] = Px.Make<T>(Av1Constants.Clip3(min, max, ps1 + f) + half);
         }
     }
 
-    private static void WideFilter(ushort[] buf, int pos, int step, int plane, int log2Size)
+    private static void WideFilter<T>(T[] buf, int pos, int step, int plane, int log2Size)
+        where T : unmanaged
     {
         int n = log2Size == 4 ? 6 : plane == 0 ? 3 : 2;
         int n2 = (log2Size == 3 && plane == 0) ? 0 : 1;
@@ -448,19 +463,19 @@ internal static partial class Av1LoopFilter
         int o = 2 * n;
         Span<int> e = stackalloc int[24];
         for (int m = -o; m < o; m++)
-            e[m + o] = buf[pos + Av1Constants.Clip3(-(n + 1), n, m) * step];
+            e[m + o] = Px.Get(buf[pos + Av1Constants.Clip3(-(n + 1), n, m) * step]);
         int window = 0;
         for (int m = -o; m <= 0; m++)
             window += e[m + o];
-        Span<ushort> f = stackalloc ushort[12];
+        Span<int> f = stackalloc int[12];
         for (int i = -n; i < n; i++)
         {
             int t = window + e[i + o] + (n2 == 1 ? e[i - 1 + o] + e[i + 1 + o] : 0);
-            f[i + n] = (ushort)Av1Constants.Round2(t, log2Size);
+            f[i + n] = Av1Constants.Round2(t, log2Size);
             if (i + 1 < n)
                 window += e[i + n + 1 + o] - e[i - n + o];
         }
         for (int i = -n; i < n; i++)
-            buf[pos + i * step] = f[i + n];
+            buf[pos + i * step] = Px.Make<T>(f[i + n]);
     }
 }

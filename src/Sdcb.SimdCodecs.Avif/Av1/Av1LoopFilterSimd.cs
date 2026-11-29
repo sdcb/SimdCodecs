@@ -26,9 +26,10 @@ internal static partial class Av1LoopFilter
 
     [SkipLocalsInit] // every tap read is loaded first: the decisions and filters read only taps inside the reach
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static void FilterEdgeVector(
-        ushort[] buf, int stride, int bitDepth, int plane,
+    internal static void FilterEdgeVector<T>(
+        T[] buf, int stride, int bitDepth, int plane,
         int x, int y, int limit, int blimit, int thresh, int dx, int dy, int filterSize)
+        where T : unmanaged
     {
         int filterLen = filterSize == 4 ? 4 : plane != 0 ? 6 : filterSize == 8 ? 8 : 16;
         // Taps k in [-reach, reach) across the edge, as many as the scalar code may read.
@@ -50,7 +51,7 @@ internal static partial class Av1LoopFilter
             return;
         }
 
-        ref ushort b = ref MemoryMarshal.GetArrayDataReference(buf);
+        ref T b = ref MemoryMarshal.GetArrayDataReference(buf);
         Unsafe.SkipInit(out Taps t);
         if (transpose)
         {
@@ -279,14 +280,16 @@ internal static partial class Av1LoopFilter
     /// <summary>
     /// Eight columns of four rows starting at <paramref name="index"/>: column c becomes tap vector dst[c] (rows as
     /// lanes), by the usual 16-bit, 32-bit interleave transpose.
+    /// Byte samples widen to 16-bit lanes as the rows load; <see cref="StoreTransposed"/> narrows them back.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void LoadTransposed(ref ushort b, int index, int stride, ref Vector128<int> dst)
+    private static void LoadTransposed<T>(ref T b, int index, int stride, ref Vector128<int> dst)
+        where T : unmanaged
     {
-        var r0 = Vector128.LoadUnsafe(ref b, (nuint)index);
-        var r1 = Vector128.LoadUnsafe(ref b, (nuint)(index + stride));
-        var r2 = Vector128.LoadUnsafe(ref b, (nuint)(index + 2 * stride));
-        var r3 = Vector128.LoadUnsafe(ref b, (nuint)(index + 3 * stride));
+        var r0 = Px.Load8U16(ref Unsafe.Add(ref b, (nint)index));
+        var r1 = Px.Load8U16(ref Unsafe.Add(ref b, (nint)(index + stride)));
+        var r2 = Px.Load8U16(ref Unsafe.Add(ref b, (nint)(index + 2 * stride)));
+        var r3 = Px.Load8U16(ref Unsafe.Add(ref b, (nint)(index + 3 * stride)));
         var a0 = Zip1(r0, r1).AsUInt32(); // r0c0 r1c0 r0c1 r1c1 r0c2 r1c2 r0c3 r1c3
         var a1 = Zip1(r2, r3).AsUInt32();
         var a2 = Zip2(r0, r1).AsUInt32(); // columns 4..7
@@ -307,7 +310,8 @@ internal static partial class Av1LoopFilter
 
     /// <summary>The inverse of <see cref="LoadTransposed"/>: tap vectors src[0..7] back to four rows of eight samples.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StoreTransposed(ref ushort b, int index, int stride, ref Vector128<int> src)
+    private static void StoreTransposed<T>(ref T b, int index, int stride, ref Vector128<int> src)
+        where T : unmanaged
     {
         // Samples are in [0, 2^bitDepth), so the unsigned narrowing is exact.
         var c01 = Vector128.Narrow(Unsafe.Add(ref src, 0).AsUInt32(), Unsafe.Add(ref src, 1).AsUInt32());
@@ -322,10 +326,10 @@ internal static partial class Av1LoopFilter
         var w1 = Zip2(v0, v1).AsUInt64(); // row 2 | row 3
         var w2 = Zip1(v2, v3).AsUInt64(); // row 0 c4..c7 | row 1 c4..c7
         var w3 = Zip2(v2, v3).AsUInt64();
-        Zip1(w0, w2).AsUInt16().StoreUnsafe(ref b, (nuint)index);
-        Zip2(w0, w2).AsUInt16().StoreUnsafe(ref b, (nuint)(index + stride));
-        Zip1(w1, w3).AsUInt16().StoreUnsafe(ref b, (nuint)(index + 2 * stride));
-        Zip2(w1, w3).AsUInt16().StoreUnsafe(ref b, (nuint)(index + 3 * stride));
+        Px.Store8U16(ref Unsafe.Add(ref b, (nint)index), Zip1(w0, w2).AsUInt16());
+        Px.Store8U16(ref Unsafe.Add(ref b, (nint)(index + stride)), Zip2(w0, w2).AsUInt16());
+        Px.Store8U16(ref Unsafe.Add(ref b, (nint)(index + 2 * stride)), Zip1(w1, w3).AsUInt16());
+        Px.Store8U16(ref Unsafe.Add(ref b, (nint)(index + 3 * stride)), Zip2(w1, w3).AsUInt16());
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -352,35 +356,30 @@ internal static partial class Av1LoopFilter
     private static Vector128<ulong> Zip2(Vector128<ulong> a, Vector128<ulong> b) =>
         Sse2.IsSupported ? Sse2.UnpackHigh(a, b) : AdvSimd.Arm64.ZipHigh(a, b);
 
-    /// <summary>Four adjacent samples: one 8-byte read, widened.</summary>
+    /// <summary>Four adjacent samples, widened.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<int> Load4(ref ushort b, int index)
-    {
-        ulong raw = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref b, (nint)index)));
-        return Vector128.WidenLower(Vector128.CreateScalarUnsafe(raw).AsUInt16()).AsInt32();
-    }
+    private static Vector128<int> Load4<T>(ref T b, int index) where T : unmanaged =>
+        Px.Load4(ref Unsafe.Add(ref b, (nint)index));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Store4(ref ushort b, int index, Vector128<int> v)
-    {
-        var packed = Vector128.Narrow(v.AsUInt32(), v.AsUInt32());
-        Unsafe.WriteUnaligned(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref b, (nint)index)), packed.AsUInt64().ToScalar());
-    }
+    private static void Store4<T>(ref T b, int index, Vector128<int> v) where T : unmanaged =>
+        Px.Store4(ref Unsafe.Add(ref b, (nint)index), v);
 
     /// <summary>Four samples one row apart (a vertical edge's tap where the rows cannot be transposed).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<int> Gather(ref ushort b, int index, int stride) => Vector128.Create(
-        Unsafe.Add(ref b, (nint)index),
-        Unsafe.Add(ref b, (nint)(index + stride)),
-        Unsafe.Add(ref b, (nint)(index + 2 * stride)),
-        (int)Unsafe.Add(ref b, (nint)(index + 3 * stride)));
+    private static Vector128<int> Gather<T>(ref T b, int index, int stride) where T : unmanaged => Vector128.Create(
+        Px.Get(Unsafe.Add(ref b, (nint)index)),
+        Px.Get(Unsafe.Add(ref b, (nint)(index + stride))),
+        Px.Get(Unsafe.Add(ref b, (nint)(index + 2 * stride))),
+        Px.Get(Unsafe.Add(ref b, (nint)(index + 3 * stride))));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Scatter(ref ushort b, int index, int stride, Vector128<int> v)
+    private static void Scatter<T>(ref T b, int index, int stride, Vector128<int> v) where T : unmanaged
     {
-        Unsafe.Add(ref b, (nint)index) = (ushort)v.GetElement(0);
-        Unsafe.Add(ref b, (nint)(index + stride)) = (ushort)v.GetElement(1);
-        Unsafe.Add(ref b, (nint)(index + 2 * stride)) = (ushort)v.GetElement(2);
-        Unsafe.Add(ref b, (nint)(index + 3 * stride)) = (ushort)v.GetElement(3);
+        Unsafe.Add(ref b, (nint)index) = Px.Make<T>(v.GetElement(0));
+        Unsafe.Add(ref b, (nint)(index + stride)) = Px.Make<T>(v.GetElement(1));
+        Unsafe.Add(ref b, (nint)(index + 2 * stride)) = Px.Make<T>(v.GetElement(2));
+        Unsafe.Add(ref b, (nint)(index + 3 * stride)) = Px.Make<T>(v.GetElement(3));
     }
 }
+
