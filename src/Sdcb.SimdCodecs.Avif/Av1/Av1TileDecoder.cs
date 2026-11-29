@@ -2257,34 +2257,53 @@ internal sealed class Av1TileDecoder
             {
                 int r = i - j;
                 int c = j;
-                for (int k = 0; k < palSize; k++) { scores[k] = 0; colorOrder[k] = k; }
-                if (c > 0) scores[map[r * 64 + (c - 1)]] += 2;
-                if (r > 0 && c > 0) scores[map[(r - 1) * 64 + (c - 1)]] += 1;
-                if (r > 0) scores[map[(r - 1) * 64 + c]] += 2;
-
-                for (int p = 0; p < 3; p++)
+                // §7.11.4's ordering: scores 2 (left), 1 (above-left), 2 (above), then three passes of a stable
+                // selection sort that moves each pass's highest score (the lowest index among equals) to the front.
+                // At most three colours score, so the order it leaves is those colours by score, then index, followed
+                // by every other colour in index order; that is built directly here.
+                int nScored = 0;
+                if (c > 0) AddScore(ref nScored, colorOrder, scores, map[r * 64 + (c - 1)], 2);
+                if (r > 0 && c > 0) AddScore(ref nScored, colorOrder, scores, map[(r - 1) * 64 + (c - 1)], 1);
+                if (r > 0) AddScore(ref nScored, colorOrder, scores, map[(r - 1) * 64 + c], 2);
+                // Order the scored colours (at most three) by score descending, then index ascending.
+                for (int p = 1; p < nScored; p++)
                 {
-                    int maxScore = scores[p];
-                    int maxIdx = p;
-                    for (int q = p + 1; q < palSize; q++)
+                    for (int q = p; q > 0 && (scores[q] > scores[q - 1] || (scores[q] == scores[q - 1] && colorOrder[q] < colorOrder[q - 1])); q--)
                     {
-                        if (scores[q] > maxScore) { maxScore = scores[q]; maxIdx = q; }
-                    }
-                    if (maxIdx != p)
-                    {
-                        int ms = scores[maxIdx];
-                        int mo = colorOrder[maxIdx];
-                        for (int k = maxIdx; k > p; k--) { scores[k] = scores[k - 1]; colorOrder[k] = colorOrder[k - 1]; }
-                        scores[p] = ms;
-                        colorOrder[p] = mo;
+                        (scores[q], scores[q - 1]) = (scores[q - 1], scores[q]);
+                        (colorOrder[q], colorOrder[q - 1]) = (colorOrder[q - 1], colorOrder[q]);
                     }
                 }
-                int hash = scores[0] * Av1Tables.PaletteColorHashMultipliers[0]
-                         + scores[1] * Av1Tables.PaletteColorHashMultipliers[1]
-                         + scores[2] * Av1Tables.PaletteColorHashMultipliers[2];
+                int hash = (nScored > 0 ? scores[0] * Av1Tables.PaletteColorHashMultipliers[0] : 0)
+                         + (nScored > 1 ? scores[1] * Av1Tables.PaletteColorHashMultipliers[1] : 0)
+                         + (nScored > 2 ? scores[2] * Av1Tables.PaletteColorHashMultipliers[2] : 0);
                 int ctx = Av1Tables.PaletteColorContext[hash];
                 int idx = sym.ReadSymbol(cdfTable.AsSpan(ctx * strideCdf, strideCdf));
-                map[r * 64 + c] = (byte)colorOrder[idx];
+                int color;
+                if (idx < nScored)
+                {
+                    color = colorOrder[idx];
+                }
+                else
+                {
+                    // The (idx - nScored)-th colour in index order among those without a score.
+                    int k = idx - nScored;
+                    color = -1;
+                    for (int v = 0; v < palSize; v++)
+                    {
+                        bool scored = false;
+                        for (int t = 0; t < nScored; t++)
+                            scored |= colorOrder[t] == v;
+                        if (!scored && k-- == 0)
+                        {
+                            color = v;
+                            break;
+                        }
+                    }
+                    if (color < 0)
+                        throw new InvalidDataException("AV1 palette colour index out of range.");
+                }
+                map[r * 64 + c] = (byte)color;
             }
         }
 
@@ -2295,6 +2314,22 @@ internal sealed class Av1TileDecoder
         }
         for (int i = onH; i < blockH; i++)
             map.AsSpan((onH - 1) * 64, blockW).CopyTo(map.AsSpan(i * 64, blockW));
+    }
+
+    /// <summary>Adds <paramref name="score"/> to colour <paramref name="color"/>'s entry, appending the colour if it has none yet.</summary>
+    private static void AddScore(ref int n, Span<int> colors, Span<int> scores, int color, int score)
+    {
+        for (int i = 0; i < n; i++)
+        {
+            if (colors[i] == color)
+            {
+                scores[i] += score;
+                return;
+            }
+        }
+        colors[n] = color;
+        scores[n] = score;
+        n++;
     }
 
     // --- Loop Restoration per-SB syntax (§5.11.57, §5.11.58) ---
