@@ -424,7 +424,7 @@ internal static class Av1FrameDecoder
                 else if (ReferenceEquals(finalPlanes, rentedCdef)) rentedCdef = null;
 
                 if (pic.Pool is not null)
-                    pic.Pool.Return(oldPlanes);
+                    pic.Pool.ReturnPlanes(oldPlanes);
                 else if (oldPooled)
                     ReturnPlanes(oldPlanes);
             }
@@ -438,31 +438,9 @@ internal static class Av1FrameDecoder
         }
     }
 
-    private static ushort[][] RentLike(Av1Picture pic)
-    {
-        var arr = new ushort[pic.Planes.Length][];
-        for (int p = 0; p < arr.Length; p++)
-            arr[p] = pic.Pool is { } pool ? pool.Rent<ushort>(pic.PlaneLengths[p], clear: false) : ArrayPool<ushort>.Shared.Rent(pic.PlaneLengths[p]);
-        return arr;
-    }
+    private static ushort[][] RentLike(Av1Picture pic) => (ushort[][])pic.RentPlanesLike();
 
-    private static void ReturnLike(Av1Picture pic, ushort[][] planes)
-    {
-        if (pic.Pool is { } pool)
-            pool.Return(planes);
-        else
-            ReturnPlanes(planes);
-    }
+    private static void ReturnLike(Av1Picture pic, ushort[][] planes) => pic.ReturnPlanesLike(planes);
 
-    internal static void ReturnPlanes(ushort[][] planes)
-    {
-        for (int p = 0; p < planes.Length; p++)
-        {
-            if (planes[p] is { Length: > 0 } buf)
-            {
-                ArrayPool<ushort>.Shared.Return(buf);
-                planes[p] = [];
-            }
-        }
-    }
+    internal static void ReturnPlanes(ushort[][] planes) => Av1Picture.ReturnShared(planes);
 }

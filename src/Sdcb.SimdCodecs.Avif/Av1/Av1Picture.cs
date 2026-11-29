@@ -23,7 +23,29 @@ internal sealed class Av1Picture : IDisposable
     internal int[] PlaneStrides { get; }
     internal int[] PlaneHeights { get; }
     internal int[] PlaneLengths { get; }
-    internal ushort[][] Planes { get; private set; }
+    /// <summary>
+    /// The planes: <c>byte[][]</c> for an 8-bit sequence (when <see cref="BytePlanesEnabled"/>), <c>ushort[][]</c>
+    /// otherwise. Pixel code takes them through <see cref="PlanesOf{T}"/> with T the sample type (see <see cref="Px"/>).
+    /// </summary>
+    private Array _planes;
+
+    /// <summary>Whether 8-bit sequences store byte planes; ushort planes for every bit depth when false.</summary>
+    internal static bool BytePlanesEnabled = false;
+
+    /// <summary>Whether the planes hold bytes (8-bit sequence) rather than ushorts.</summary>
+    internal bool BytePlanes => _planes is byte[][];
+
+    /// <summary>The planes as <typeparamref name="T"/>[][] (T the sample type the picture stores).</summary>
+    internal T[][] PlanesOf<T>() where T : unmanaged => (T[][])_planes;
+
+    /// <summary>The planes, every element an array of samples (byte[] or ushort[]).</summary>
+    internal Array[] RawPlanes => (Array[])_planes;
+
+    /// <summary>The planes of a ushort picture (a byte picture throws).</summary>
+    internal ushort[][] Planes => (ushort[][])_planes;
+
+    internal int PlaneCount => ((Array[])_planes).Length;
+
     internal bool PlanesPooled { get; private set; }
 
     /// <summary>
@@ -55,7 +77,8 @@ internal sealed class Av1Picture : IDisposable
         PlaneStrides = new int[numPlanes];
         PlaneHeights = new int[numPlanes];
         PlaneLengths = new int[numPlanes];
-        Planes = new ushort[numPlanes][];
+        bool bytes = seq.BitDepth == 8 && BytePlanesEnabled;
+        _planes = bytes ? new byte[numPlanes][] : new ushort[numPlanes][];
         PlanesPooled = pooled;
         Pool = pool;
 
@@ -73,29 +96,80 @@ internal sealed class Av1Picture : IDisposable
             PlaneStrides[p] = stride;
             PlaneHeights[p] = height;
             PlaneLengths[p] = len;
-            if (pool is not null)
-            {
-                // Coded samples are all written by reconstruction; the padding past them is read by the post filters'
-                // edge handling, so it starts at zero as a new array would.
-                Planes[p] = pool.Rent<ushort>(len, clear: true);
-            }
-            else if (pooled)
-            {
-                var buf = ArrayPool<ushort>.Shared.Rent(len);
-                // Clear only what is needed? No, tile decoding writes every coded pixel; clear padding to keep deterministic edges.
-                buf.AsSpan(0, len).Clear();
-                Planes[p] = buf;
-            }
+            // Coded samples are all written by reconstruction; the padding past them is read by the post filters'
+            // edge handling, so it starts at zero as a new array would.
+            if (bytes)
+                PlanesOf<byte>()[p] = NewPlane<byte>(len, pooled, pool, clear: true);
             else
+                PlanesOf<ushort>()[p] = NewPlane<ushort>(len, pooled, pool, clear: true);
+        }
+    }
+
+    private static T[] NewPlane<T>(int len, bool pooled, Av1PlanePool? pool, bool clear) where T : unmanaged
+    {
+        if (pool is not null)
+            return pool.Rent<T>(len, clear);
+        if (pooled)
+        {
+            var buf = ArrayPool<T>.Shared.Rent(len);
+            if (clear)
+                buf.AsSpan(0, len).Clear();
+            return buf;
+        }
+        return new T[len];
+    }
+
+    /// <summary>A set of planes shaped like this picture's (same sample type and lengths), from its pool or the shared one.</summary>
+    internal Array RentPlanesLike()
+    {
+        if (BytePlanes)
+        {
+            var arr = new byte[PlaneCount][];
+            for (int p = 0; p < arr.Length; p++)
+                arr[p] = NewPlane<byte>(PlaneLengths[p], pooled: true, Pool, clear: false);
+            return arr;
+        }
+        var arr16 = new ushort[PlaneCount][];
+        for (int p = 0; p < arr16.Length; p++)
+            arr16[p] = NewPlane<ushort>(PlaneLengths[p], pooled: true, Pool, clear: false);
+        return arr16;
+    }
+
+    /// <summary>Gives back planes from <see cref="RentPlanesLike"/> (or a picture's) to this picture's pool or the shared one.</summary>
+    internal void ReturnPlanesLike(Array planes)
+    {
+        if (Pool is { } pool)
+            pool.ReturnPlanes(planes);
+        else
+            ReturnShared(planes);
+    }
+
+    /// <summary>Returns every plane to the shared array pool and empties the slots.</summary>
+    internal static void ReturnShared(Array planes)
+    {
+        if (planes is byte[][] b)
+            ReturnShared(b);
+        else
+            ReturnShared((ushort[][])planes);
+    }
+
+    private static void ReturnShared<T>(T[][] planes) where T : unmanaged
+    {
+        for (int p = 0; p < planes.Length; p++)
+        {
+            if (planes[p] is { Length: > 0 } buf)
             {
-                Planes[p] = new ushort[len];
+                ArrayPool<T>.Shared.Return(buf);
+                planes[p] = [];
             }
         }
     }
 
-    internal void TakePlanes(ushort[][] planes, bool pooled)
+    internal void TakePlanes(Array planes, bool pooled)
     {
-        Planes = planes;
+        if (planes.GetType() != _planes.GetType())
+            throw new InvalidOperationException("Planes of another sample type.");
+        _planes = planes;
         PlanesPooled = pooled;
     }
 
@@ -117,7 +191,7 @@ internal sealed class Av1Picture : IDisposable
     {
         if (Pool is not null && --_holders == 0)
         {
-            Pool.Return(Planes);
+            Pool.ReturnPlanes(_planes);
             if (Saved is not null)
             {
                 foreach (var a in Saved)
@@ -136,8 +210,8 @@ internal sealed class Av1Picture : IDisposable
     internal Av1Picture Clone()
     {
         var copy = new Av1Picture(this);
-        for (int p = 0; p < Planes.Length; p++)
-            Planes[p].AsSpan(0, PlaneLengths[p]).CopyTo(copy.Planes[p]);
+        for (int p = 0; p < PlaneCount; p++)
+            Array.Copy(RawPlanes[p], copy.RawPlanes[p], PlaneLengths[p]);
         return copy;
     }
 
@@ -146,7 +220,7 @@ internal sealed class Av1Picture : IDisposable
         if (PlanesPooled)
         {
             PlanesPooled = false;
-            Av1FrameDecoder.ReturnPlanes(Planes);
+            ReturnShared(_planes);
         }
     }
 
@@ -166,10 +240,17 @@ internal sealed class Av1Picture : IDisposable
         PlaneStrides = (int[])src.PlaneStrides.Clone();
         PlaneHeights = (int[])src.PlaneHeights.Clone();
         PlaneLengths = (int[])src.PlaneLengths.Clone();
-        Planes = new ushort[src.Planes.Length][];
         PlanesPooled = false;
         Pool = src.Pool;
-        for (int p = 0; p < Planes.Length; p++)
-            Planes[p] = Pool is not null ? Pool.Rent<ushort>(src.PlaneLengths[p], clear: false) : new ushort[src.PlaneLengths[p]];
+        bool bytes = src.BytePlanes;
+        int n = src.PlaneCount;
+        _planes = bytes ? new byte[n][] : new ushort[n][];
+        for (int p = 0; p < n; p++)
+        {
+            if (bytes)
+                PlanesOf<byte>()[p] = NewPlane<byte>(src.PlaneLengths[p], pooled: false, Pool, clear: false);
+            else
+                PlanesOf<ushort>()[p] = NewPlane<ushort>(src.PlaneLengths[p], pooled: false, Pool, clear: false);
+        }
     }
 }

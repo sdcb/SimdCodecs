@@ -52,8 +52,16 @@ internal sealed class Av1PlanePool
         }
     }
 
-    /// <summary>Takes back every plane of <paramref name="planes"/> and empties the slots.</summary>
-    internal void Return(ushort[][] planes)
+    /// <summary>Takes back every plane of <paramref name="planes"/> (byte[][] or ushort[][]) and empties the slots.</summary>
+    internal void ReturnPlanes(Array planes)
+    {
+        if (planes is byte[][] b)
+            ReturnPlanes(b);
+        else
+            ReturnPlanes((ushort[][])planes);
+    }
+
+    private void ReturnPlanes<T>(T[][] planes)
     {
         for (int p = 0; p < planes.Length; p++)
         {
