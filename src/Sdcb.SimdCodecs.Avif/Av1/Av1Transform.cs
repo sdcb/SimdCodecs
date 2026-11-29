@@ -234,6 +234,12 @@ internal static class Av1Transform
         int rowKind = GetRowTransformKind(txType, lossless);
         int colKind = GetColTransformKind(txType, lossless);
 
+        // Rows past activeRows are zero in dequantBuf, and every 1D transform takes zeros to zeros (no offsets; the
+        // clamps and rounding shifts keep 0), so rounding the count up to whole 8-row groups changes no output and
+        // lets the 8-row pass take the block instead of a 4-row pass and a partial remainder.
+        if (rowClampRange <= 20 && Avx2.IsSupported && activeRows >= 3 && (activeRows & 7) != 0)
+            activeRows = Math.Min(Math.Min(32, h), (activeRows + 7) & ~7);
+
         // Row pass: the vector butterflies multiply in int32 directly up to rowClampRange 18 (8 and 10 bits) and with
         // split inputs at 20 (12 bits), see ITxRange.
         if (rowClampRange <= 20 && Avx2.IsSupported && activeRows >= 8)
