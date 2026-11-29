@@ -53,8 +53,9 @@ internal static class Av1Transform
     /// <summary>
     /// Dequantizes <paramref name="quant"/> (tw*th coefficients), runs the 2D inverse transform,
     /// and adds the residual in-place onto <paramref name="planeBuf"/> at (<paramref name="x"/>, <paramref name="y"/>).
+    /// <typeparamref name="T"/> is the plane's sample type (byte or ushort, see <see cref="Px"/>).
     /// </summary>
-    internal static void Reconstruct(
+    internal static void Reconstruct<T>(
         Av1FrameHeader fh,
         int bitDepth,
         int plane,
@@ -64,12 +65,12 @@ internal static class Av1Transform
         int txType,
         ReadOnlySpan<int> quant,
         int eob,
-        ushort[] planeBuf,
+        T[] planeBuf,
         int stride,
         int x,
         int y,
         int[] dequantBuf,
-        int[] residualBuf)
+        int[] residualBuf) where T : unmanaged
     {
         if (eob == 0) return;
 
@@ -226,10 +227,10 @@ internal static class Av1Transform
         return activeRows;
     }
 
-    private static void RunTransform(Av1FrameHeader fh, int bitDepth, int txSz, int txType, bool lossless, int log2W,
+    private static void RunTransform<T>(Av1FrameHeader fh, int bitDepth, int txSz, int txType, bool lossless, int log2W,
         int log2H, int w, int h, int tw, int rowShift, int colShift, int rowClampRange, int colClampRange, int colMin,
-        int colMax, bool rectScale, int activeRows, ushort[] planeBuf, int stride, int x, int y, int[] dequantBuf,
-        int[] residualBuf)
+        int colMax, bool rectScale, int activeRows, T[] planeBuf, int stride, int x, int y, int[] dequantBuf,
+        int[] residualBuf) where T : unmanaged
     {
         int rowKind = GetRowTransformKind(txType, lossless);
         int colKind = GetColTransformKind(txType, lossless);
@@ -279,6 +280,19 @@ internal static class Av1Transform
             return;
         }
 
+        ColPassAndAddScalar(residualBuf, planeBuf, stride, x, y, w, h, colKind, log2H, colShift, colClampRange, flipUd, flipLr, maxSample);
+    }
+
+    /// <summary>
+    /// The scalar column pass and residual add: the twin of <see cref="Av1TransformSimd.ColPassAndAddV128"/> and
+    /// <see cref="Av1TransformSimd.ColPassAndAddV256"/>. Overwrites <paramref name="residualBuf"/> with the column output.
+    /// </summary>
+    internal static void ColPassAndAddScalar<T>(
+        int[] residualBuf, T[] planeBuf, int stride,
+        int x, int y, int w, int h,
+        int colKind, int log2H, int colShift, int colClampRange,
+        bool flipUd, bool flipLr, int maxSample) where T : unmanaged
+    {
         Span<int> ct = stackalloc int[64];
         Span<int> cCopy = stackalloc int[64];
         for (int j = 0; j < w; j++)
@@ -301,8 +315,8 @@ internal static class Av1Transform
             {
                 for (int j = 0; j < w; j++)
                 {
-                    int v = planeBuf[dstRow + j] + residualBuf[resRow + j];
-                    planeBuf[dstRow + j] = (ushort)(v < 0 ? 0 : v > maxSample ? maxSample : v);
+                    int v = Px.Get(planeBuf[dstRow + j]) + residualBuf[resRow + j];
+                    planeBuf[dstRow + j] = Px.Make<T>(v < 0 ? 0 : v > maxSample ? maxSample : v);
                 }
             }
             else
@@ -310,8 +324,8 @@ internal static class Av1Transform
                 for (int j = 0; j < w; j++)
                 {
                     int xx = w - j - 1;
-                    int v = planeBuf[dstRow + xx] + residualBuf[resRow + j];
-                    planeBuf[dstRow + xx] = (ushort)(v < 0 ? 0 : v > maxSample ? maxSample : v);
+                    int v = Px.Get(planeBuf[dstRow + xx]) + residualBuf[resRow + j];
+                    planeBuf[dstRow + xx] = Px.Make<T>(v < 0 ? 0 : v > maxSample ? maxSample : v);
                 }
             }
         }
@@ -350,7 +364,7 @@ internal static class Av1Transform
             residualBuf.AsSpan(activeRows * w, (h - activeRows) * w).Clear();
     }
 
-    private static void AddConstantResidual(ushort[] planeBuf, int stride, int x, int y, int w, int h, int res, int maxSample)
+    private static void AddConstantResidual<T>(T[] planeBuf, int stride, int x, int y, int w, int h, int res, int maxSample) where T : unmanaged
     {
         if (Vector256.IsHardwareAccelerated)
         {
@@ -362,13 +376,19 @@ internal static class Av1Transform
             Av1TransformSimd.AddConstantResidualV128(planeBuf, stride, x, y, w, h, res, maxSample);
             return;
         }
+        AddConstantResidualScalar(planeBuf, stride, x, y, w, h, res, maxSample);
+    }
+
+    /// <summary>The scalar DC-only add: the twin of <see cref="Av1TransformSimd.AddConstantResidualV128"/> and <see cref="Av1TransformSimd.AddConstantResidualV256"/>.</summary>
+    internal static void AddConstantResidualScalar<T>(T[] planeBuf, int stride, int x, int y, int w, int h, int res, int maxSample) where T : unmanaged
+    {
         for (int i = 0; i < h; i++)
         {
             int dstRow = (y + i) * stride + x;
             for (int j = 0; j < w; j++)
             {
-                int v = planeBuf[dstRow + j] + res;
-                planeBuf[dstRow + j] = (ushort)(v < 0 ? 0 : v > maxSample ? maxSample : v);
+                int v = Px.Get(planeBuf[dstRow + j]) + res;
+                planeBuf[dstRow + j] = Px.Make<T>(v < 0 ? 0 : v > maxSample ? maxSample : v);
             }
         }
     }

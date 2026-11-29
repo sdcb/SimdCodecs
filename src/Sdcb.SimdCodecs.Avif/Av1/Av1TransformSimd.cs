@@ -96,28 +96,29 @@ internal static class Av1TransformSimd
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void AddConstantResidualV256(ushort[] planeBuf, int stride, int x, int y, int w, int h, int res, int maxSample)
+    internal static unsafe void AddConstantResidualV256<T>(T[] planeBuf, int stride, int x, int y, int w, int h, int res, int maxSample) where T : unmanaged
     {
         // Writes land at (y + r) * stride + x + c with r < h, c < w: this check keeps them inside planeBuf.
         if (x < 0 || y < 0 || (long)(y + h - 1) * stride + x + w > planeBuf.Length)
             throw new InvalidDataException("AV1 transform block lies outside its buffers.");
 
+        // Samples are widened to 16-bit lanes (byte planes too) and narrowed back after the clamp to [0, maxSample].
         Vector256<short> vRes = Vector256.Create((short)res);
         Vector256<short> vZero = Vector256<short>.Zero;
         Vector256<short> vMax = Vector256.Create((short)maxSample);
 
-        fixed (ushort* pBase = planeBuf)
+        fixed (T* pBase = planeBuf)
         {
-            short* dst = (short*)pBase + y * stride + x;
+            T* dst = pBase + y * stride + x;
             if (w >= 16)
             {
                 for (int i = 0; i < h; i++)
                 {
-                    short* row = dst + i * stride;
+                    T* row = dst + i * stride;
                     for (int j = 0; j < w; j += 16)
                     {
-                        Vector256<short> v = Vector256.Load(row + j) + vRes;
-                        Vector256.Store(Vector256.Min(vMax, Vector256.Max(vZero, v)), row + j);
+                        Vector256<short> v = Px.Load16U16V256(ref row[j]).AsInt16() + vRes;
+                        Px.Store16U16V256(ref row[j], Vector256.Min(vMax, Vector256.Max(vZero, v)).AsUInt16());
                     }
                 }
             }
@@ -125,12 +126,12 @@ internal static class Av1TransformSimd
             {
                 for (int i = 0; i < h; i += 2)
                 {
-                    short* r0 = dst + i * stride;
-                    short* r1 = r0 + stride;
-                    Vector256<short> v = Vector256.Create(Vector128.Load(r0), Vector128.Load(r1)) + vRes;
+                    T* r0 = dst + i * stride;
+                    T* r1 = r0 + stride;
+                    Vector256<short> v = Vector256.Create(Px.Load8U16(ref *r0), Px.Load8U16(ref *r1)).AsInt16() + vRes;
                     v = Vector256.Min(vMax, Vector256.Max(vZero, v));
-                    Vector128.Store(v.GetLower(), r0);
-                    Vector128.Store(v.GetUpper(), r1);
+                    Px.Store8U16(ref *r0, v.GetLower().AsUInt16());
+                    Px.Store8U16(ref *r1, v.GetUpper().AsUInt16());
                 }
             }
             else // w == 4
@@ -140,19 +141,18 @@ internal static class Av1TransformSimd
                 Vector128<short> vMax128 = vMax.GetLower();
                 for (int i = 0; i < h; i += 2)
                 {
-                    short* r0 = dst + i * stride;
-                    short* r1 = r0 + stride;
-                    Vector128<short> v = Vector128.Create(*(long*)r0, *(long*)r1).AsInt16() + vRes128;
+                    T* r0 = dst + i * stride;
+                    T* r1 = r0 + stride;
+                    Vector128<short> v = Load4x2U16(r0, r1) + vRes128;
                     v = Vector128.Min(vMax128, Vector128.Max(vZero128, v));
-                    *(long*)r0 = v.AsInt64().GetElement(0);
-                    *(long*)r1 = v.AsInt64().GetElement(1);
+                    Store4x2U16(r0, r1, v);
                 }
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void AddConstantResidualV128(ushort[] planeBuf, int stride, int x, int y, int w, int h, int res, int maxSample)
+    internal static unsafe void AddConstantResidualV128<T>(T[] planeBuf, int stride, int x, int y, int w, int h, int res, int maxSample) where T : unmanaged
     {
         // Writes land at (y + r) * stride + x + c with r < h, c < w: this check keeps them inside planeBuf.
         if (x < 0 || y < 0 || (long)(y + h - 1) * stride + x + w > planeBuf.Length)
@@ -162,18 +162,18 @@ internal static class Av1TransformSimd
         Vector128<short> vZero = Vector128<short>.Zero;
         Vector128<short> vMax = Vector128.Create((short)maxSample);
 
-        fixed (ushort* pBase = planeBuf)
+        fixed (T* pBase = planeBuf)
         {
-            short* dst = (short*)pBase + y * stride + x;
+            T* dst = pBase + y * stride + x;
             if (w >= 8)
             {
                 for (int i = 0; i < h; i++)
                 {
-                    short* row = dst + i * stride;
+                    T* row = dst + i * stride;
                     for (int j = 0; j < w; j += 8)
                     {
-                        Vector128<short> v = Vector128.Load(row + j) + vRes;
-                        Vector128.Store(Vector128.Min(vMax, Vector128.Max(vZero, v)), row + j);
+                        Vector128<short> v = Px.Load8U16(ref row[j]).AsInt16() + vRes;
+                        Px.Store8U16(ref row[j], Vector128.Min(vMax, Vector128.Max(vZero, v)).AsUInt16());
                     }
                 }
             }
@@ -181,14 +181,42 @@ internal static class Av1TransformSimd
             {
                 for (int i = 0; i < h; i += 2)
                 {
-                    short* r0 = dst + i * stride;
-                    short* r1 = r0 + stride;
-                    Vector128<short> v = Vector128.Create(*(long*)r0, *(long*)r1).AsInt16() + vRes;
+                    T* r0 = dst + i * stride;
+                    T* r1 = r0 + stride;
+                    Vector128<short> v = Load4x2U16(r0, r1) + vRes;
                     v = Vector128.Min(vMax, Vector128.Max(vZero, v));
-                    *(long*)r0 = v.AsInt64().GetElement(0);
-                    *(long*)r1 = v.AsInt64().GetElement(1);
+                    Store4x2U16(r0, r1, v);
                 }
             }
+        }
+    }
+
+    /// <summary>4 samples at <paramref name="r0"/> into 16-bit lanes 0-3, 4 at <paramref name="r1"/> into lanes 4-7.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe Vector128<short> Load4x2U16<T>(T* r0, T* r1) where T : unmanaged
+    {
+        if (typeof(T) == typeof(byte))
+        {
+            ulong both = *(uint*)r0 | ((ulong)*(uint*)r1 << 32);
+            return Vector128.WidenLower(Vector128.CreateScalarUnsafe(both).AsByte()).AsInt16();
+        }
+        return Vector128.Create(*(long*)r0, *(long*)r1).AsInt16();
+    }
+
+    /// <summary>Stores 16-bit lanes 0-3 (samples in range for the plane) at <paramref name="r0"/>, lanes 4-7 at <paramref name="r1"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void Store4x2U16<T>(T* r0, T* r1, Vector128<short> v) where T : unmanaged
+    {
+        if (typeof(T) == typeof(byte))
+        {
+            Vector128<uint> b = Vector128.Narrow(v.AsUInt16(), v.AsUInt16()).AsUInt32();
+            *(uint*)r0 = b.GetElement(0);
+            *(uint*)r1 = b.GetElement(1);
+        }
+        else
+        {
+            *(long*)r0 = v.AsInt64().GetElement(0);
+            *(long*)r1 = v.AsInt64().GetElement(1);
         }
     }
 
@@ -445,11 +473,11 @@ internal static class Av1TransformSimd
 
     [System.Runtime.CompilerServices.SkipLocalsInit] // every stackalloc element read is written first (audited)
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void ColPassAndAddV256(
-        int[] residualBuf, ushort[] planeBuf, int stride,
+    internal static unsafe void ColPassAndAddV256<T>(
+        int[] residualBuf, T[] planeBuf, int stride,
         int x, int y, int w, int h,
         int colKind, int log2H, int colShift, int colClampRange,
-        bool flipUd, bool flipLr, int maxSample)
+        bool flipUd, bool flipLr, int maxSample) where T : unmanaged
     {
         // v / tmp hold 64 vectors, one per row: h <= 64. residualBuf reads stay below h * w; plane writes land at
         // (y + r) * stride + x + c with r < h, c < w, which the last clause keeps inside planeBuf.
@@ -465,7 +493,7 @@ internal static class Av1TransformSimd
         Vector256<int> vMaxS = Vector256.Create(maxSample);
 
         fixed (int* resBase = residualBuf)
-        fixed (ushort* planeBase = planeBuf)
+        fixed (T* planeBase = planeBuf)
         {
             for (int j = 0; j < w; j += 8)
             {
@@ -480,13 +508,10 @@ internal static class Av1TransformSimd
                     {
                         Vector256<int> r = colShift > 0 ? Vector256.ShiftRightArithmetic(v[i] + vColRnd, colShift) : v[i];
                         int yy = flipUd ? (h - i - 1) : i;
-                        ushort* dst = planeBase + (y + yy) * stride + x + j;
-                        Vector256<int> pred = Avx2.ConvertToVector256Int32(dst);
+                        T* dst = planeBase + (y + yy) * stride + x + j;
+                        Vector256<int> pred = Px.Load8V256(ref *dst);
                         Vector256<int> sum = Vector256.Min(vMaxS, Vector256.Max(vZero, pred + r));
-                        // Pack 8 int32 (0..4095) into 8 ushort via PackUnsignedSaturate + Permute4x64
-                        Vector256<ushort> packed = Avx2.PackUnsignedSaturate(sum, sum);
-                        Vector256<ulong> perm = Avx2.Permute4x64(packed.AsUInt64(), 0b11_01_10_00);
-                        Vector128.Store(perm.GetLower().AsUInt16(), dst);
+                        Px.Store8V256(ref *dst, sum); // 8 clamped lanes, packed to samples
                     }
                 }
                 else
@@ -498,12 +523,10 @@ internal static class Av1TransformSimd
                         Vector256<int> r = colShift > 0 ? Vector256.ShiftRightArithmetic(v[i] + vColRnd, colShift) : v[i];
                         r = Avx2.PermuteVar8x32(r, revIdx);
                         int yy = flipUd ? (h - i - 1) : i;
-                        ushort* dst = planeBase + (y + yy) * stride + dstCol;
-                        Vector256<int> pred = Avx2.ConvertToVector256Int32(dst);
+                        T* dst = planeBase + (y + yy) * stride + dstCol;
+                        Vector256<int> pred = Px.Load8V256(ref *dst);
                         Vector256<int> sum = Vector256.Min(vMaxS, Vector256.Max(vZero, pred + r));
-                        Vector256<ushort> packed = Avx2.PackUnsignedSaturate(sum, sum);
-                        Vector256<ulong> perm = Avx2.Permute4x64(packed.AsUInt64(), 0b11_01_10_00);
-                        Vector128.Store(perm.GetLower().AsUInt16(), dst);
+                        Px.Store8V256(ref *dst, sum);
                     }
                 }
             }
@@ -512,11 +535,11 @@ internal static class Av1TransformSimd
 
     [System.Runtime.CompilerServices.SkipLocalsInit] // every stackalloc element read is written first (audited)
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void ColPassAndAddV128(
-        int[] residualBuf, ushort[] planeBuf, int stride,
+    internal static unsafe void ColPassAndAddV128<T>(
+        int[] residualBuf, T[] planeBuf, int stride,
         int x, int y, int w, int h,
         int colKind, int log2H, int colShift, int colClampRange,
-        bool flipUd, bool flipLr, int maxSample)
+        bool flipUd, bool flipLr, int maxSample) where T : unmanaged
     {
         // v / tmp hold 64 vectors, one per row: h <= 64. residualBuf reads stay below h * w; plane writes land at
         // (y + r) * stride + x + c with r < h, c < w, which the last clause keeps inside planeBuf.
@@ -532,7 +555,7 @@ internal static class Av1TransformSimd
         Vector128<int> vMaxS = Vector128.Create(maxSample);
 
         fixed (int* resBase = residualBuf)
-        fixed (ushort* planeBase = planeBuf)
+        fixed (T* planeBase = planeBuf)
         {
             for (int j = 0; j < w; j += 4)
             {
@@ -547,11 +570,10 @@ internal static class Av1TransformSimd
                     {
                         Vector128<int> r = colShift > 0 ? Vector128.ShiftRightArithmetic(v[i] + vColRnd, colShift) : v[i];
                         int yy = flipUd ? (h - i - 1) : i;
-                        ushort* dst = planeBase + (y + yy) * stride + x + j;
-                        Vector128<int> pred = Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)dst).AsUInt16()).AsInt32();
+                        T* dst = planeBase + (y + yy) * stride + x + j;
+                        Vector128<int> pred = Px.Load4(ref *dst);
                         Vector128<int> sum = Vector128.Min(vMaxS, Vector128.Max(vZero, pred + r));
-                        Vector128<ushort> packed = Vector128.Narrow(sum.AsUInt32(), sum.AsUInt32());
-                        *(ulong*)dst = packed.AsUInt64().GetElement(0);
+                        Px.Store4(ref *dst, sum);
                     }
                 }
                 else
@@ -562,11 +584,10 @@ internal static class Av1TransformSimd
                         Vector128<int> r = colShift > 0 ? Vector128.ShiftRightArithmetic(v[i] + vColRnd, colShift) : v[i];
                         r = Vector128.Shuffle(r, Vector128.Create(3, 2, 1, 0));
                         int yy = flipUd ? (h - i - 1) : i;
-                        ushort* dst = planeBase + (y + yy) * stride + dstCol;
-                        Vector128<int> pred = Vector128.WidenLower(Vector128.CreateScalarUnsafe(*(ulong*)dst).AsUInt16()).AsInt32();
+                        T* dst = planeBase + (y + yy) * stride + dstCol;
+                        Vector128<int> pred = Px.Load4(ref *dst);
                         Vector128<int> sum = Vector128.Min(vMaxS, Vector128.Max(vZero, pred + r));
-                        Vector128<ushort> packed = Vector128.Narrow(sum.AsUInt32(), sum.AsUInt32());
-                        *(ulong*)dst = packed.AsUInt64().GetElement(0);
+                        Px.Store4(ref *dst, sum);
                     }
                 }
             }
