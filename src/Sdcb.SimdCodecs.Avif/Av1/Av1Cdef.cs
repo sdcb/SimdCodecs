@@ -24,8 +24,18 @@ internal static class Av1Cdef
 
     /// <summary>
     /// Runs CDEF reading from <paramref name="srcPlanes"/> and writing into <paramref name="dstPlanes"/>.
+    /// Both plane sets are <c>byte[][]</c> (8-bit planes) or both <c>ushort[][]</c>.
     /// </summary>
-    internal static void Apply(Av1SequenceHeader seq, Av1FrameHeader fh, Av1Picture pic, Av1FrameState st, ushort[][] srcPlanes, ushort[][] dstPlanes)
+    internal static void Apply(Av1SequenceHeader seq, Av1FrameHeader fh, Av1Picture pic, Av1FrameState st, Array srcPlanes, Array dstPlanes)
+    {
+        if (srcPlanes is byte[][] srcBytes)
+            Apply(seq, fh, pic, st, srcBytes, (byte[][])dstPlanes);
+        else
+            Apply(seq, fh, pic, st, (ushort[][])srcPlanes, (ushort[][])dstPlanes);
+    }
+
+    private static void Apply<T>(Av1SequenceHeader seq, Av1FrameHeader fh, Av1Picture pic, Av1FrameState st, T[][] srcPlanes, T[][] dstPlanes)
+        where T : unmanaged
     {
         int numPlanes = seq.NumPlanes;
         int bitDepth = seq.BitDepth;
@@ -53,10 +63,11 @@ internal static class Av1Cdef
         }
     }
 
-    private static void ApplyRow(
+    private static void ApplyRow<T>(
         Av1SequenceHeader seq, Av1FrameHeader fh, Av1Picture pic, Av1FrameState st,
-        ushort[][] srcPlanes, ushort[][] dstPlanes,
+        T[][] srcPlanes, T[][] dstPlanes,
         int numPlanes, int bitDepth, int coeffShift, int miRows, int miCols, int r)
+        where T : unmanaged
     {
         int cr = r >> 4;
         for (int c = 0; c < miCols; c += 2)
@@ -114,7 +125,8 @@ internal static class Av1Cdef
         }
     }
 
-    private static void FindDirection(ushort[] yBuf, int stride, int bitDepth, int r, int c, out int yDir, out int variance)
+    private static void FindDirection<T>(T[] yBuf, int stride, int bitDepth, int r, int c, out int yDir, out int variance)
+        where T : unmanaged
     {
         int x0 = c << 2;
         int y0 = r << 2;
@@ -126,7 +138,8 @@ internal static class Av1Cdef
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static unsafe void FindDirectionV128(ushort[] yBuf, int stride, int x0, int y0, int shift, out int yDir, out int variance)
+    internal static unsafe void FindDirectionV128<T>(T[] yBuf, int stride, int x0, int y0, int shift, out int yDir, out int variance)
+        where T : unmanaged
     {
         // One up-front bounds check proves all 8 rows x 8 cols in yBuf are in-bounds.
         int lastIdx = (y0 + 7) * stride + x0 + 7;
@@ -157,12 +170,12 @@ internal static class Av1Cdef
         Vector128<byte> revMask = Vector128.Create((byte)14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
         int cost2 = 0;
 
-        fixed (ushort* basePtr = yBuf)
+        fixed (T* basePtr = yBuf)
         {
-            ushort* rowPtr = basePtr + y0 * stride + x0;
+            T* rowPtr = basePtr + y0 * stride + x0;
             for (int i = 0; i < 8; i++)
             {
-                Vector128<short> row = Vector128.ShiftRightLogical(Vector128.Load((short*)rowPtr), shift) - v128;
+                Vector128<short> row = Vector128.ShiftRightLogical(Load8(rowPtr), shift) - v128;
                 rowPtr += stride;
 
                 // Dir 6 (vertical): sum columns
@@ -256,7 +269,8 @@ internal static class Av1Cdef
             + (p[2] * p[2] + p[8] * p[8]) * DivTable[6];
     }
 
-    private static void FindDirectionScalar(ushort[] yBuf, int stride, int x0, int y0, int shift, out int yDir, out int variance)
+    internal static void FindDirectionScalar<T>(T[] yBuf, int stride, int x0, int y0, int shift, out int yDir, out int variance)
+        where T : unmanaged
     {
         Span<int> partial = stackalloc int[8 * 15];
         partial.Clear();
@@ -268,7 +282,7 @@ internal static class Av1Cdef
             int rowOff = (y0 + i) * stride + x0;
             for (int j = 0; j < 8; j++)
             {
-                int x = (yBuf[rowOff + j] >> shift) - 128;
+                int x = (Px.Get(yBuf[rowOff + j]) >> shift) - 128;
                 partial[0 * 15 + (i + j)] += x;
                 partial[1 * 15 + (i + (j >> 1))] += x;
                 partial[2 * 15 + i] += x;
@@ -330,10 +344,11 @@ internal static class Av1Cdef
         variance = (bestCost - cost[(yDir + 4) & 7]) >> 10;
     }
 
-    internal static void FilterBlock(
-        ushort[] src, ushort[] dst, int stride,
+    internal static void FilterBlock<T>(
+        T[] src, T[] dst, int stride,
         int miRows, int miCols, int subX, int subY, int coeffShift,
         int r, int c, int priStr, int secStr, int damping, int dir)
+        where T : unmanaged
     {
         int x0 = (c * 4) >> subX;
         int y0 = (r * 4) >> subY;
@@ -402,11 +417,12 @@ internal static class Av1Cdef
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static unsafe void FilterInterior8xH_V256(
-        ushort[] src, ushort[] dst, int stride,
+    internal static unsafe void FilterInterior8xH_V256<T>(
+        T[] src, T[] dst, int stride,
         int x0, int y0, int h,
         int tapSet, int priStr, int priDampAdj, int secStr, int secDampAdj,
         int dir, int dirSec1, int dirSec2)
+        where T : unmanaged
     {
         // Range proof: every tap reads src at (y0 + r + dy) * stride + x0 + c + dx with r < h, c < 8 and (dy, dx) from
         // CdefDirections, whose offsets lie in [-2, 2]; so all reads fall in [minOff, maxOff] (a vector of 8 at column
@@ -437,32 +453,32 @@ internal static class Av1Cdef
         Vector256<short> vSTap1 = Vector256.Create((short)sTap1);
         Vector256<short> vEight = Vector256.Create((short)8);
 
-        fixed (ushort* srcBase = src)
-        fixed (ushort* dstBase = dst)
+        fixed (T* srcBase = src)
+        fixed (T* dstBase = dst)
         {
-            short* sBase = (short*)srcBase;
-            short* dBase = (short*)dstBase;
+            T* sBase = srcBase;
+            T* dBase = dstBase;
 
             // Process 2 rows (16 pixels) per Vector256 iteration.
             for (int i = 0; i < h; i += 2)
             {
-                short* r0 = sBase + (y0 + i) * stride + x0;
-                short* r1 = r0 + stride;
-                Vector256<short> x = Vector256.Create(Vector128.Load(r0), Vector128.Load(r1));
+                T* r0 = sBase + (y0 + i) * stride + x0;
+                T* r1 = r0 + stride;
+                Vector256<short> x = Vector256.Create(Load8(r0), Load8(r1));
                 Vector256<short> sum = Vector256<short>.Zero;
                 Vector256<short> max = x;
                 Vector256<short> min = x;
 
                 if (priStr != 0)
                 {
-                    Vector256<short> p0m = Vector256.Create(Vector128.Load(r0 - pOff0), Vector128.Load(r1 - pOff0));
-                    Vector256<short> p0p = Vector256.Create(Vector128.Load(r0 + pOff0), Vector128.Load(r1 + pOff0));
+                    Vector256<short> p0m = Vector256.Create(Load8(r0 - pOff0), Load8(r1 - pOff0));
+                    Vector256<short> p0p = Vector256.Create(Load8(r0 + pOff0), Load8(r1 + pOff0));
                     max = Vector256.Max(max, Vector256.Max(p0m, p0p));
                     min = Vector256.Min(min, Vector256.Min(p0m, p0p));
                     sum += vPTap0 * (ConstrainV256(p0m - x, vPriStr, priDampAdj) + ConstrainV256(p0p - x, vPriStr, priDampAdj));
 
-                    Vector256<short> p1m = Vector256.Create(Vector128.Load(r0 - pOff1), Vector128.Load(r1 - pOff1));
-                    Vector256<short> p1p = Vector256.Create(Vector128.Load(r0 + pOff1), Vector128.Load(r1 + pOff1));
+                    Vector256<short> p1m = Vector256.Create(Load8(r0 - pOff1), Load8(r1 - pOff1));
+                    Vector256<short> p1p = Vector256.Create(Load8(r0 + pOff1), Load8(r1 + pOff1));
                     max = Vector256.Max(max, Vector256.Max(p1m, p1p));
                     min = Vector256.Min(min, Vector256.Min(p1m, p1p));
                     sum += vPTap1 * (ConstrainV256(p1m - x, vPriStr, priDampAdj) + ConstrainV256(p1p - x, vPriStr, priDampAdj));
@@ -470,30 +486,30 @@ internal static class Av1Cdef
                 else
                 {
                     // Even when priStr == 0, primary neighbors still participate in min/max clamping per §7.15.3!
-                    Vector256<short> p0m = Vector256.Create(Vector128.Load(r0 - pOff0), Vector128.Load(r1 - pOff0));
-                    Vector256<short> p0p = Vector256.Create(Vector128.Load(r0 + pOff0), Vector128.Load(r1 + pOff0));
-                    Vector256<short> p1m = Vector256.Create(Vector128.Load(r0 - pOff1), Vector128.Load(r1 - pOff1));
-                    Vector256<short> p1p = Vector256.Create(Vector128.Load(r0 + pOff1), Vector128.Load(r1 + pOff1));
+                    Vector256<short> p0m = Vector256.Create(Load8(r0 - pOff0), Load8(r1 - pOff0));
+                    Vector256<short> p0p = Vector256.Create(Load8(r0 + pOff0), Load8(r1 + pOff0));
+                    Vector256<short> p1m = Vector256.Create(Load8(r0 - pOff1), Load8(r1 - pOff1));
+                    Vector256<short> p1p = Vector256.Create(Load8(r0 + pOff1), Load8(r1 + pOff1));
                     max = Vector256.Max(max, Vector256.Max(Vector256.Max(p0m, p0p), Vector256.Max(p1m, p1p)));
                     min = Vector256.Min(min, Vector256.Min(Vector256.Min(p0m, p0p), Vector256.Min(p1m, p1p)));
                 }
 
                 if (secStr != 0)
                 {
-                    Vector256<short> a0m = Vector256.Create(Vector128.Load(r0 - s1Off0), Vector128.Load(r1 - s1Off0));
-                    Vector256<short> a0p = Vector256.Create(Vector128.Load(r0 + s1Off0), Vector128.Load(r1 + s1Off0));
-                    Vector256<short> b0m = Vector256.Create(Vector128.Load(r0 - s2Off0), Vector128.Load(r1 - s2Off0));
-                    Vector256<short> b0p = Vector256.Create(Vector128.Load(r0 + s2Off0), Vector128.Load(r1 + s2Off0));
+                    Vector256<short> a0m = Vector256.Create(Load8(r0 - s1Off0), Load8(r1 - s1Off0));
+                    Vector256<short> a0p = Vector256.Create(Load8(r0 + s1Off0), Load8(r1 + s1Off0));
+                    Vector256<short> b0m = Vector256.Create(Load8(r0 - s2Off0), Load8(r1 - s2Off0));
+                    Vector256<short> b0p = Vector256.Create(Load8(r0 + s2Off0), Load8(r1 + s2Off0));
                     max = Vector256.Max(max, Vector256.Max(Vector256.Max(a0m, a0p), Vector256.Max(b0m, b0p)));
                     min = Vector256.Min(min, Vector256.Min(Vector256.Min(a0m, a0p), Vector256.Min(b0m, b0p)));
                     sum += vSTap0 * (
                         ConstrainV256(a0m - x, vSecStr, secDampAdj) + ConstrainV256(a0p - x, vSecStr, secDampAdj) +
                         ConstrainV256(b0m - x, vSecStr, secDampAdj) + ConstrainV256(b0p - x, vSecStr, secDampAdj));
 
-                    Vector256<short> a1m = Vector256.Create(Vector128.Load(r0 - s1Off1), Vector128.Load(r1 - s1Off1));
-                    Vector256<short> a1p = Vector256.Create(Vector128.Load(r0 + s1Off1), Vector128.Load(r1 + s1Off1));
-                    Vector256<short> b1m = Vector256.Create(Vector128.Load(r0 - s2Off1), Vector128.Load(r1 - s2Off1));
-                    Vector256<short> b1p = Vector256.Create(Vector128.Load(r0 + s2Off1), Vector128.Load(r1 + s2Off1));
+                    Vector256<short> a1m = Vector256.Create(Load8(r0 - s1Off1), Load8(r1 - s1Off1));
+                    Vector256<short> a1p = Vector256.Create(Load8(r0 + s1Off1), Load8(r1 + s1Off1));
+                    Vector256<short> b1m = Vector256.Create(Load8(r0 - s2Off1), Load8(r1 - s2Off1));
+                    Vector256<short> b1p = Vector256.Create(Load8(r0 + s2Off1), Load8(r1 + s2Off1));
                     max = Vector256.Max(max, Vector256.Max(Vector256.Max(a1m, a1p), Vector256.Max(b1m, b1p)));
                     min = Vector256.Min(min, Vector256.Min(Vector256.Min(a1m, a1p), Vector256.Min(b1m, b1p)));
                     sum += vSTap1 * (
@@ -502,14 +518,14 @@ internal static class Av1Cdef
                 }
                 else
                 {
-                    Vector256<short> a0m = Vector256.Create(Vector128.Load(r0 - s1Off0), Vector128.Load(r1 - s1Off0));
-                    Vector256<short> a0p = Vector256.Create(Vector128.Load(r0 + s1Off0), Vector128.Load(r1 + s1Off0));
-                    Vector256<short> b0m = Vector256.Create(Vector128.Load(r0 - s2Off0), Vector128.Load(r1 - s2Off0));
-                    Vector256<short> b0p = Vector256.Create(Vector128.Load(r0 + s2Off0), Vector128.Load(r1 + s2Off0));
-                    Vector256<short> a1m = Vector256.Create(Vector128.Load(r0 - s1Off1), Vector128.Load(r1 - s1Off1));
-                    Vector256<short> a1p = Vector256.Create(Vector128.Load(r0 + s1Off1), Vector128.Load(r1 + s1Off1));
-                    Vector256<short> b1m = Vector256.Create(Vector128.Load(r0 - s2Off1), Vector128.Load(r1 - s2Off1));
-                    Vector256<short> b1p = Vector256.Create(Vector128.Load(r0 + s2Off1), Vector128.Load(r1 + s2Off1));
+                    Vector256<short> a0m = Vector256.Create(Load8(r0 - s1Off0), Load8(r1 - s1Off0));
+                    Vector256<short> a0p = Vector256.Create(Load8(r0 + s1Off0), Load8(r1 + s1Off0));
+                    Vector256<short> b0m = Vector256.Create(Load8(r0 - s2Off0), Load8(r1 - s2Off0));
+                    Vector256<short> b0p = Vector256.Create(Load8(r0 + s2Off0), Load8(r1 + s2Off0));
+                    Vector256<short> a1m = Vector256.Create(Load8(r0 - s1Off1), Load8(r1 - s1Off1));
+                    Vector256<short> a1p = Vector256.Create(Load8(r0 + s1Off1), Load8(r1 + s1Off1));
+                    Vector256<short> b1m = Vector256.Create(Load8(r0 - s2Off1), Load8(r1 - s2Off1));
+                    Vector256<short> b1p = Vector256.Create(Load8(r0 + s2Off1), Load8(r1 + s2Off1));
                     max = Vector256.Max(max, Vector256.Max(Vector256.Max(Vector256.Max(a0m, a0p), Vector256.Max(b0m, b0p)),
                                                            Vector256.Max(Vector256.Max(a1m, a1p), Vector256.Max(b1m, b1p))));
                     min = Vector256.Min(min, Vector256.Min(Vector256.Min(Vector256.Min(a0m, a0p), Vector256.Min(b0m, b0p)),
@@ -519,19 +535,20 @@ internal static class Av1Cdef
                 Vector256<short> delta = Vector256.ShiftRightArithmetic(sum + Vector256.ShiftRightArithmetic(sum, 15) + vEight, 4);
                 Vector256<short> res = Vector256.Min(max, Vector256.Max(min, x + delta));
 
-                short* d0 = dBase + (y0 + i) * stride + x0;
-                Vector128.Store(res.GetLower(), d0);
-                Vector128.Store(res.GetUpper(), d0 + stride);
+                T* d0 = dBase + (y0 + i) * stride + x0;
+                Store8(d0, res.GetLower());
+                Store8(d0 + stride, res.GetUpper());
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static unsafe void FilterInterior8xH_V128(
-        ushort[] src, ushort[] dst, int stride,
+    internal static unsafe void FilterInterior8xH_V128<T>(
+        T[] src, T[] dst, int stride,
         int x0, int y0, int h,
         int tapSet, int priStr, int priDampAdj, int secStr, int secDampAdj,
         int dir, int dirSec1, int dirSec2)
+        where T : unmanaged
     {
         // Range proof: every tap reads src at (y0 + r + dy) * stride + x0 + c + dx with r < h, c < 8 and (dy, dx) from
         // CdefDirections, whose offsets lie in [-2, 2]; so all reads fall in [minOff, maxOff] (a vector of 8 at column
@@ -559,24 +576,24 @@ internal static class Av1Cdef
         Vector128<short> vSTap1 = Vector128.Create((short)SecTaps[tapSet, 1]);
         Vector128<short> vEight = Vector128.Create((short)8);
 
-        fixed (ushort* srcBase = src)
-        fixed (ushort* dstBase = dst)
+        fixed (T* srcBase = src)
+        fixed (T* dstBase = dst)
         {
-            short* sBase = (short*)srcBase;
-            short* dBase = (short*)dstBase;
+            T* sBase = srcBase;
+            T* dBase = dstBase;
 
             for (int i = 0; i < h; i++)
             {
-                short* r0 = sBase + (y0 + i) * stride + x0;
-                Vector128<short> x = Vector128.Load(r0);
+                T* r0 = sBase + (y0 + i) * stride + x0;
+                Vector128<short> x = Load8(r0);
                 Vector128<short> sum = Vector128<short>.Zero;
                 Vector128<short> max = x;
                 Vector128<short> min = x;
 
-                Vector128<short> p0m = Vector128.Load(r0 - pOff0);
-                Vector128<short> p0p = Vector128.Load(r0 + pOff0);
-                Vector128<short> p1m = Vector128.Load(r0 - pOff1);
-                Vector128<short> p1p = Vector128.Load(r0 + pOff1);
+                Vector128<short> p0m = Load8(r0 - pOff0);
+                Vector128<short> p0p = Load8(r0 + pOff0);
+                Vector128<short> p1m = Load8(r0 - pOff1);
+                Vector128<short> p1p = Load8(r0 + pOff1);
                 max = Vector128.Max(max, Vector128.Max(Vector128.Max(p0m, p0p), Vector128.Max(p1m, p1p)));
                 min = Vector128.Min(min, Vector128.Min(Vector128.Min(p0m, p0p), Vector128.Min(p1m, p1p)));
                 if (priStr != 0)
@@ -585,14 +602,14 @@ internal static class Av1Cdef
                     sum += vPTap1 * (ConstrainV128(p1m - x, vPriStr, priDampAdj) + ConstrainV128(p1p - x, vPriStr, priDampAdj));
                 }
 
-                Vector128<short> a0m = Vector128.Load(r0 - s1Off0);
-                Vector128<short> a0p = Vector128.Load(r0 + s1Off0);
-                Vector128<short> b0m = Vector128.Load(r0 - s2Off0);
-                Vector128<short> b0p = Vector128.Load(r0 + s2Off0);
-                Vector128<short> a1m = Vector128.Load(r0 - s1Off1);
-                Vector128<short> a1p = Vector128.Load(r0 + s1Off1);
-                Vector128<short> b1m = Vector128.Load(r0 - s2Off1);
-                Vector128<short> b1p = Vector128.Load(r0 + s2Off1);
+                Vector128<short> a0m = Load8(r0 - s1Off0);
+                Vector128<short> a0p = Load8(r0 + s1Off0);
+                Vector128<short> b0m = Load8(r0 - s2Off0);
+                Vector128<short> b0p = Load8(r0 + s2Off0);
+                Vector128<short> a1m = Load8(r0 - s1Off1);
+                Vector128<short> a1p = Load8(r0 + s1Off1);
+                Vector128<short> b1m = Load8(r0 - s2Off1);
+                Vector128<short> b1p = Load8(r0 + s2Off1);
                 max = Vector128.Max(max, Vector128.Max(Vector128.Max(Vector128.Max(a0m, a0p), Vector128.Max(b0m, b0p)),
                                                        Vector128.Max(Vector128.Max(a1m, a1p), Vector128.Max(b1m, b1p))));
                 min = Vector128.Min(min, Vector128.Min(Vector128.Min(Vector128.Min(a0m, a0p), Vector128.Min(b0m, b0p)),
@@ -608,17 +625,18 @@ internal static class Av1Cdef
                 }
 
                 Vector128<short> delta = Vector128.ShiftRightArithmetic(sum + Vector128.ShiftRightArithmetic(sum, 15) + vEight, 4);
-                Vector128.Store(Vector128.Min(max, Vector128.Max(min, x + delta)), dBase + (y0 + i) * stride + x0);
+                Store8(dBase + (y0 + i) * stride + x0, Vector128.Min(max, Vector128.Max(min, x + delta)));
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static unsafe void FilterInterior4x4_V128(
-        ushort[] src, ushort[] dst, int stride,
+    internal static unsafe void FilterInterior4x4_V128<T>(
+        T[] src, T[] dst, int stride,
         int x0, int y0,
         int tapSet, int priStr, int priDampAdj, int secStr, int secDampAdj,
         int dir, int dirSec1, int dirSec2)
+        where T : unmanaged
     {
         // Range proof: as for the 8xH kernels with a 4x4 block — reads in [minOff, maxOff] (CdefDirections offsets lie in
         // [-2, 2]), writes at (y0 + r) * stride + x0 + c, r, c < 4. Out of range: the scalar path.
@@ -645,26 +663,26 @@ internal static class Av1Cdef
         Vector128<short> vSTap1 = Vector128.Create((short)SecTaps[tapSet, 1]);
         Vector128<short> vEight = Vector128.Create((short)8);
 
-        fixed (ushort* srcBase = src)
-        fixed (ushort* dstBase = dst)
+        fixed (T* srcBase = src)
+        fixed (T* dstBase = dst)
         {
-            short* sBase = (short*)srcBase;
-            short* dBase = (short*)dstBase;
+            T* sBase = srcBase;
+            T* dBase = dstBase;
 
             // Pack 2 rows of 4 pixels into one Vector128<short> (2 iterations for 4x4 chroma).
             for (int i = 0; i < 4; i += 2)
             {
-                short* r0 = sBase + (y0 + i) * stride + x0;
-                short* r1 = r0 + stride;
-                Vector128<short> x = Load2x4(r0, r1);
+                T* r0 = sBase + (y0 + i) * stride + x0;
+                T* r1 = r0 + stride;
+                Vector128<short> x = LoadRows2x4(r0, r1);
                 Vector128<short> sum = Vector128<short>.Zero;
                 Vector128<short> max = x;
                 Vector128<short> min = x;
 
-                Vector128<short> p0m = Load2x4(r0 - pOff0, r1 - pOff0);
-                Vector128<short> p0p = Load2x4(r0 + pOff0, r1 + pOff0);
-                Vector128<short> p1m = Load2x4(r0 - pOff1, r1 - pOff1);
-                Vector128<short> p1p = Load2x4(r0 + pOff1, r1 + pOff1);
+                Vector128<short> p0m = LoadRows2x4(r0 - pOff0, r1 - pOff0);
+                Vector128<short> p0p = LoadRows2x4(r0 + pOff0, r1 + pOff0);
+                Vector128<short> p1m = LoadRows2x4(r0 - pOff1, r1 - pOff1);
+                Vector128<short> p1p = LoadRows2x4(r0 + pOff1, r1 + pOff1);
                 max = Vector128.Max(max, Vector128.Max(Vector128.Max(p0m, p0p), Vector128.Max(p1m, p1p)));
                 min = Vector128.Min(min, Vector128.Min(Vector128.Min(p0m, p0p), Vector128.Min(p1m, p1p)));
                 if (priStr != 0)
@@ -673,14 +691,14 @@ internal static class Av1Cdef
                     sum += vPTap1 * (ConstrainV128(p1m - x, vPriStr, priDampAdj) + ConstrainV128(p1p - x, vPriStr, priDampAdj));
                 }
 
-                Vector128<short> a0m = Load2x4(r0 - s1Off0, r1 - s1Off0);
-                Vector128<short> a0p = Load2x4(r0 + s1Off0, r1 + s1Off0);
-                Vector128<short> b0m = Load2x4(r0 - s2Off0, r1 - s2Off0);
-                Vector128<short> b0p = Load2x4(r0 + s2Off0, r1 + s2Off0);
-                Vector128<short> a1m = Load2x4(r0 - s1Off1, r1 - s1Off1);
-                Vector128<short> a1p = Load2x4(r0 + s1Off1, r1 + s1Off1);
-                Vector128<short> b1m = Load2x4(r0 - s2Off1, r1 - s2Off1);
-                Vector128<short> b1p = Load2x4(r0 + s2Off1, r1 + s2Off1);
+                Vector128<short> a0m = LoadRows2x4(r0 - s1Off0, r1 - s1Off0);
+                Vector128<short> a0p = LoadRows2x4(r0 + s1Off0, r1 + s1Off0);
+                Vector128<short> b0m = LoadRows2x4(r0 - s2Off0, r1 - s2Off0);
+                Vector128<short> b0p = LoadRows2x4(r0 + s2Off0, r1 + s2Off0);
+                Vector128<short> a1m = LoadRows2x4(r0 - s1Off1, r1 - s1Off1);
+                Vector128<short> a1p = LoadRows2x4(r0 + s1Off1, r1 + s1Off1);
+                Vector128<short> b1m = LoadRows2x4(r0 - s2Off1, r1 - s2Off1);
+                Vector128<short> b1p = LoadRows2x4(r0 + s2Off1, r1 + s2Off1);
                 max = Vector128.Max(max, Vector128.Max(Vector128.Max(Vector128.Max(a0m, a0p), Vector128.Max(b0m, b0p)),
                                                        Vector128.Max(Vector128.Max(a1m, a1p), Vector128.Max(b1m, b1p))));
                 min = Vector128.Min(min, Vector128.Min(Vector128.Min(Vector128.Min(a0m, a0p), Vector128.Min(b0m, b0p)),
@@ -698,9 +716,8 @@ internal static class Av1Cdef
                 Vector128<short> delta = Vector128.ShiftRightArithmetic(sum + Vector128.ShiftRightArithmetic(sum, 15) + vEight, 4);
                 Vector128<short> res = Vector128.Min(max, Vector128.Max(min, x + delta));
 
-                short* d0 = dBase + (y0 + i) * stride + x0;
-                *(long*)d0 = res.AsInt64().GetElement(0);
-                *(long*)(d0 + stride) = res.AsInt64().GetElement(1);
+                T* d0 = dBase + (y0 + i) * stride + x0;
+                StoreRows2x4(d0, d0 + stride, res);
             }
         }
     }
@@ -721,11 +738,12 @@ internal static class Av1Cdef
     /// </summary>
     [SkipLocalsInit] // the buffer is filled for every row and column the taps read before it is read
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe void FilterPaddedV128(
-        ushort[] src, ushort[] dst, int stride,
+    internal static unsafe void FilterPaddedV128<T>(
+        T[] src, T[] dst, int stride,
         int x0, int y0, int w, int h, int maxX, int maxY,
         int tapSet, int priStr, int priDampAdj, int secStr, int secDampAdj,
         int dir, int dirSec1, int dirSec2)
+        where T : unmanaged
     {
         // Writes land at (y0 + r) * stride + x0 + c, r < h, c < w: one check, else the scalar path. Reads of src are
         // bounds-checked array accesses below.
@@ -735,14 +753,14 @@ internal static class Av1Cdef
             return;
         }
 
-        // Block sample (r, c) at buf[(r + 2) * T + c + 2]; taps reach 2 rows and columns out, and a row's 8-lane load
-        // starts at column c + dx >= -2 and ends at w + 1 + ... <= 11 < T.
-        const int T = 16;
-        short* buf = stackalloc short[12 * T];
+        // Block sample (r, c) at buf[(r + 2) * BufStride + c + 2]; taps reach 2 rows and columns out, and a row's 8-lane load
+        // starts at column c + dx >= -2 and ends at w + 1 + ... <= 11 < BufStride.
+        const int BufStride = 16;
+        short* buf = stackalloc short[12 * BufStride];
         for (int r = -2; r < h + 2; r++)
         {
             int sy = y0 + r;
-            short* row = buf + (r + 2) * T + 2;
+            short* row = buf + (r + 2) * BufStride + 2;
             if ((uint)sy >= (uint)maxY)
             {
                 for (int c = -2; c < w + 2; c++)
@@ -753,16 +771,16 @@ internal static class Av1Cdef
             for (int c = -2; c < w + 2; c++)
             {
                 int sx = x0 + c;
-                row[c] = (uint)sx < (uint)maxX ? (short)src[rowOff + sx] : Unavailable;
+                row[c] = (uint)sx < (uint)maxX ? (short)Px.Get(src[rowOff + sx]) : Unavailable;
             }
         }
 
-        int pOff0 = Av1Tables.CdefDirections[(dir * 2) * 2] * T + Av1Tables.CdefDirections[(dir * 2) * 2 + 1];
-        int pOff1 = Av1Tables.CdefDirections[(dir * 2 + 1) * 2] * T + Av1Tables.CdefDirections[(dir * 2 + 1) * 2 + 1];
-        int s1Off0 = Av1Tables.CdefDirections[(dirSec1 * 2) * 2] * T + Av1Tables.CdefDirections[(dirSec1 * 2) * 2 + 1];
-        int s1Off1 = Av1Tables.CdefDirections[(dirSec1 * 2 + 1) * 2] * T + Av1Tables.CdefDirections[(dirSec1 * 2 + 1) * 2 + 1];
-        int s2Off0 = Av1Tables.CdefDirections[(dirSec2 * 2) * 2] * T + Av1Tables.CdefDirections[(dirSec2 * 2) * 2 + 1];
-        int s2Off1 = Av1Tables.CdefDirections[(dirSec2 * 2 + 1) * 2] * T + Av1Tables.CdefDirections[(dirSec2 * 2 + 1) * 2 + 1];
+        int pOff0 = Av1Tables.CdefDirections[(dir * 2) * 2] * BufStride + Av1Tables.CdefDirections[(dir * 2) * 2 + 1];
+        int pOff1 = Av1Tables.CdefDirections[(dir * 2 + 1) * 2] * BufStride + Av1Tables.CdefDirections[(dir * 2 + 1) * 2 + 1];
+        int s1Off0 = Av1Tables.CdefDirections[(dirSec1 * 2) * 2] * BufStride + Av1Tables.CdefDirections[(dirSec1 * 2) * 2 + 1];
+        int s1Off1 = Av1Tables.CdefDirections[(dirSec1 * 2 + 1) * 2] * BufStride + Av1Tables.CdefDirections[(dirSec1 * 2 + 1) * 2 + 1];
+        int s2Off0 = Av1Tables.CdefDirections[(dirSec2 * 2) * 2] * BufStride + Av1Tables.CdefDirections[(dirSec2 * 2) * 2 + 1];
+        int s2Off1 = Av1Tables.CdefDirections[(dirSec2 * 2 + 1) * 2] * BufStride + Av1Tables.CdefDirections[(dirSec2 * 2 + 1) * 2 + 1];
 
         Vector128<short> vPriStr = Vector128.Create((short)priStr);
         Vector128<short> vSecStr = Vector128.Create((short)secStr);
@@ -778,15 +796,15 @@ internal static class Av1Cdef
         offs[4] = -s1Off0; offs[5] = s1Off0; offs[6] = -s2Off0; offs[7] = s2Off0;
         offs[8] = -s1Off1; offs[9] = s1Off1; offs[10] = -s2Off1; offs[11] = s2Off1;
 
-        fixed (ushort* dstBase = dst)
+        fixed (T* dstBase = dst)
         {
-            short* dBase = (short*)dstBase;
+            T* dBase = dstBase;
             // Eight lanes: one row of an 8-wide block, or two rows of a 4-wide one.
             int rowsPerStep = w == 8 ? 1 : 2;
             for (int i = 0; i < h; i += rowsPerStep)
             {
-                short* r0 = buf + (i + 2) * T + 2;
-                short* r1 = r0 + T;
+                short* r0 = buf + (i + 2) * BufStride + 2;
+                short* r1 = r0 + BufStride;
                 Vector128<short> x = w == 8 ? Vector128.Load(r0) : Load2x4(r0, r1);
                 Vector128<short> sum = Vector128<short>.Zero;
                 Vector128<short> max = x;
@@ -812,15 +830,14 @@ internal static class Av1Cdef
                 Vector128<short> delta = Vector128.ShiftRightArithmetic(sum + Vector128.ShiftRightArithmetic(sum, 15) + vEight, 4);
                 Vector128<short> res = Vector128.Min(max, Vector128.Max(min, x + delta));
 
-                short* d0 = dBase + (y0 + i) * stride + x0;
+                T* d0 = dBase + (y0 + i) * stride + x0;
                 if (w == 8)
                 {
-                    Vector128.Store(res, d0);
+                    Store8(d0, res);
                 }
                 else
                 {
-                    *(long*)d0 = res.AsInt64().GetElement(0);
-                    *(long*)(d0 + stride) = res.AsInt64().GetElement(1);
+                    StoreRows2x4(d0, d0 + stride, res);
                 }
             }
         }
@@ -830,11 +847,48 @@ internal static class Av1Cdef
     private static unsafe Vector128<short> Load2x4(short* a, short* b)
         => Vector128.Create(*(long*)a, *(long*)b).AsInt16();
 
-    internal static void FilterBlockScalar(
-        ushort[] src, ushort[] dst, int stride,
+    /// <summary>8 plane samples at <paramref name="p"/> into 16-bit lanes.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe Vector128<short> Load8<T>(T* p) where T : unmanaged
+        => Px.Load8U16(ref Unsafe.AsRef<T>(p)).AsInt16();
+
+    /// <summary>Stores 8 16-bit lanes (samples in range for the plane) as plane samples at <paramref name="p"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void Store8<T>(T* p, Vector128<short> v) where T : unmanaged
+        => Px.Store8U16(ref Unsafe.AsRef<T>(p), v.AsUInt16());
+
+    /// <summary>4 plane samples at <paramref name="a"/> into lanes 0-3 and 4 at <paramref name="b"/> into lanes 4-7.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe Vector128<short> LoadRows2x4<T>(T* a, T* b) where T : unmanaged
+    {
+        if (Px.Is8<T>())
+            return Vector128.WidenLower(Vector128.Create(Unsafe.ReadUnaligned<uint>(a), Unsafe.ReadUnaligned<uint>(b), 0u, 0u).AsByte()).AsInt16();
+        return Vector128.Create(*(long*)a, *(long*)b).AsInt16();
+    }
+
+    /// <summary>Stores lanes 0-3 at <paramref name="a"/> and lanes 4-7 at <paramref name="b"/> as plane samples (in range).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void StoreRows2x4<T>(T* a, T* b, Vector128<short> v) where T : unmanaged
+    {
+        if (Px.Is8<T>())
+        {
+            Vector128<uint> n = Vector128.Narrow(v.AsUInt16(), v.AsUInt16()).AsUInt32();
+            Unsafe.WriteUnaligned(a, n.GetElement(0));
+            Unsafe.WriteUnaligned(b, n.GetElement(1));
+        }
+        else
+        {
+            *(long*)a = v.AsInt64().GetElement(0);
+            *(long*)b = v.AsInt64().GetElement(1);
+        }
+    }
+
+    internal static void FilterBlockScalar<T>(
+        T[] src, T[] dst, int stride,
         int x0, int y0, int w, int h, int maxX, int maxY,
         int tapSet, int priStr, int priDampAdj, int secStr, int secDampAdj,
         int dir, int dirSec1, int dirSec2)
+        where T : unmanaged
     {
         for (int i = 0; i < h; i++)
         {
@@ -842,7 +896,7 @@ internal static class Av1Cdef
             for (int j = 0; j < w; j++)
             {
                 int px = x0 + j;
-                int x = src[py * stride + px];
+                int x = Px.Get(src[py * stride + px]);
                 int sum = 0;
                 int max = x;
                 int min = x;
@@ -861,7 +915,7 @@ internal static class Av1Cdef
                         int nx = px + sign * Av1Tables.CdefDirections[pOff + 1];
                         if ((uint)ny < (uint)maxY && (uint)nx < (uint)maxX)
                         {
-                            int p = src[ny * stride + nx];
+                            int p = Px.Get(src[ny * stride + nx]);
                             sum += pTap * Constrain(p - x, priStr, priDampAdj);
                             if (p > max) max = p;
                             if (p < min) min = p;
@@ -871,7 +925,7 @@ internal static class Av1Cdef
                         nx = px + sign * Av1Tables.CdefDirections[s1Off + 1];
                         if ((uint)ny < (uint)maxY && (uint)nx < (uint)maxX)
                         {
-                            int s = src[ny * stride + nx];
+                            int s = Px.Get(src[ny * stride + nx]);
                             sum += sTap * Constrain(s - x, secStr, secDampAdj);
                             if (s > max) max = s;
                             if (s < min) min = s;
@@ -881,7 +935,7 @@ internal static class Av1Cdef
                         nx = px + sign * Av1Tables.CdefDirections[s2Off + 1];
                         if ((uint)ny < (uint)maxY && (uint)nx < (uint)maxX)
                         {
-                            int s = src[ny * stride + nx];
+                            int s = Px.Get(src[ny * stride + nx]);
                             sum += sTap * Constrain(s - x, secStr, secDampAdj);
                             if (s > max) max = s;
                             if (s < min) min = s;
@@ -890,7 +944,7 @@ internal static class Av1Cdef
                 }
 
                 int delta = (8 + sum - (sum < 0 ? 1 : 0)) >> 4;
-                dst[py * stride + px] = (ushort)Av1Constants.Clip3(min, max, x + delta);
+                dst[py * stride + px] = Px.Make<T>(Av1Constants.Clip3(min, max, x + delta));
             }
         }
     }
