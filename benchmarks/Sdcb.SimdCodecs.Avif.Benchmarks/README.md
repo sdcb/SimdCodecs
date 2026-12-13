@@ -18,8 +18,10 @@ The same-process A/B used for every optimisation (see the repository's `benchmar
 
 ```bash
 dotnet run --project benchmarks/Sdcb.SimdCodecs.Avif.Benchmarks -c Release -- baseline HEAD      # build the commit to compare against
-dotnet run --project benchmarks/Sdcb.SimdCodecs.Avif.Benchmarks -c Release -- ab [--multi] [--anim] [--stage CASE] [--gcstats]
+dotnet run --project benchmarks/Sdcb.SimdCodecs.Avif.Benchmarks -c Release -- ab [--multi] [--anim] [--stage CASE] [--gcstats] [--output-changed]
 ```
+
+`ab` refuses to time a fixture whose two sides decode to different pixels. `--output-changed` is for a change that alters the output on purpose (the colour step, say): those rows are timed anyway and marked `*`.
 
 Both sides are warmed up with up to 32 alternating decodes each (30 s per fixture at most) before the timed reps, so neither side is timed while its once-per-decode code is still waiting for tier-up.
 
@@ -31,6 +33,7 @@ dotnet run --project benchmarks/Sdcb.SimdCodecs.Avif.Benchmarks -c Release -- me
 
 ## Results
 
+- [2026-12-13, Ryzen 7 5800X, bilinear chroma, full H.273 matrices, native region decode](results/2026-12-13-amd-ryzen-7-5800x-colour-region.md): the colour step's cost and the whole-decode A/B, single image and animation.
 - [2026-11-29, Ryzen 7 5800X, M4 8-bit round: byte planes, 16-bit-lane kernels](results/2026-11-29-amd-ryzen-7-5800x-m4-lowbd.md): 8-bit content in byte planes, deblocking in 16-bit lanes two segments per call, 8x8 / 16x16 transforms of 8-bit content in 16-bit lanes with fused dequantization, AVX2 colour rows; `ab --stage`; A/B, refreshed tables, peak memory, ablation.
 - [2026-11-29, Ryzen 7 5800X, M4 second entropy round, records and LR memory](results/2026-11-29-amd-ryzen-7-5800x-m4-parse2.md): coefficient loop per class and stride with packed level bytes and vector CDF updates, in-place loop restoration, chunked varint parse-ahead records, 8-row transform rounding; dropped multiply-add inter kernels; cumulative and per-commit A/B, refreshed tables, peak memory, ablation.
 - [2026-11-29, Ryzen 7 5800X, M4 entropy and animation round](results/2026-11-29-amd-ryzen-7-5800x-m4-entropy.md): coefficient loops with the decoder in registers, deblocking edge logic, inter and CDEF edge blocks, animation buffer pooling; cumulative and per-commit A/B, refreshed tables, peak memory, ablation.
