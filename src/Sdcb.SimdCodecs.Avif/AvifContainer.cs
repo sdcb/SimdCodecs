@@ -538,6 +538,21 @@ internal sealed class AvifContainer
         return -1;
     }
 
+    /// <summary>
+    /// The size the first tile of <paramref name="plan"/> declares in its <c>ispe</c>, when it has a valid one (every
+    /// tile of a grid has one size). A decode checks the decoded tiles against it before relying on it.
+    /// </summary>
+    internal (int Width, int Height)? TileSize(ReadOnlySpan<byte> data, ImagePlan plan)
+    {
+        if (plan.Tiles.Count == 0)
+            return null;
+        var ispe = Items.FindProperty(data, plan.Tiles[0].Id, PropIspe);
+        if (ispe.Length < 12)
+            return null;
+        uint w = ReadU32(ispe[4..]), h = ReadU32(ispe[8..]);
+        return w is > 0 and <= MaxDimension && h is > 0 and <= MaxDimension ? ((int)w, (int)h) : null;
+    }
+
     internal (int Width, int Height) DisplaySize() => DisplaySize(Primary.CanvasWidth, Primary.CanvasHeight, Transforms);
 
     internal static (int Width, int Height) DisplaySize(int w, int h, List<Transform> transforms)

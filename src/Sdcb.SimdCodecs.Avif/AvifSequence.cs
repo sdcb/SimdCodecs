@@ -651,8 +651,10 @@ internal sealed class AvifSequenceDecoder
     /// The colour parameters to render <paramref name="primary"/> with: the container's <c>nclx</c>, else the
     /// bitstream's.
     /// </summary>
-    internal (int MatrixCoefficients, bool FullRange) ColorOf(Av1Picture primary) =>
-        _seq.NclxColour is { } nclx ? (nclx.MatrixCoefficients, nclx.FullRange) : (primary.MatrixCoefficients, primary.FullRange);
+    internal (int MatrixCoefficients, bool FullRange, int ColourPrimaries) ColorOf(Av1Picture primary) =>
+        _seq.NclxColour is { } nclx
+            ? (nclx.MatrixCoefficients, nclx.FullRange, nclx.ColourPrimaries)
+            : (primary.MatrixCoefficients, primary.FullRange, primary.ColorPrimaries);
 
     /// <summary>
     /// Decodes frame <paramref name="index"/> (from the nearest sync sample at or before it, or on from the frame
@@ -752,8 +754,7 @@ internal sealed class AvifSequenceDecoder
             aFull = alpha.FullRange;
         }
 
-        int matrix = _seq.NclxColour is { } nclx ? nclx.MatrixCoefficients : primary.MatrixCoefficients;
-        bool fullRange = _seq.NclxColour is { } nclx2 ? nclx2.FullRange : primary.FullRange;
+        var (matrix, fullRange, primaries) = ColorOf(primary);
 
         return new AvifDecodedPlanes
         {
@@ -771,6 +772,8 @@ internal sealed class AvifSequenceDecoder
             AlphaFullRange = aFull,
             MatrixCoefficients = matrix,
             FullRange = fullRange,
+            ColourPrimaries = primaries,
+            ChromaSamplePosition = primary.ChromaSamplePosition,
             IsPremultiplied = false,
         };
     }

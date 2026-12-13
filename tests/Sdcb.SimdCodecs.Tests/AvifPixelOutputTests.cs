@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using Sdcb.SimdCodecs.Avif;
 using Shouldly;
@@ -106,7 +107,7 @@ public sealed class AvifPixelOutputTests
     }
 
     /// <summary>
-    /// The RGBA8 / RGBA16 row renderers over every combination of colour and alpha sample type, straight and
+    /// The renderer's RGBA8 / RGBA16 / RGBA16-high-byte outputs over every combination of colour and alpha sample type, straight and
     /// premultiplied, with and without alpha, in studio and full range: a byte plane renders as the ushort plane of
     /// the same values. A ushort alpha plane may be deeper than the colour (an 8-bit colour picture with 10-bit alpha).
     /// </summary>
@@ -115,8 +116,6 @@ public sealed class AvifPixelOutputTests
     public void RowRenderers_ByteAndMixedPlanesEqualUshortPlanes(bool fullRange, int matrix)
     {
         var rng = new Random(1000 + matrix * 10 + (fullRange ? 1 : 0));
-        var k8 = AvifColor.For(matrix, fullRange, 8);
-        var k16 = AvifColor.For16(matrix, fullRange, 8);
         const int Rows = 4;
         foreach (int width in Widths)
         {
@@ -143,42 +142,20 @@ public sealed class AvifPixelOutputTests
                                 ushort[]? aRef = alphaKind switch { 0 => null, 8 => aw, _ => aw10 };
                                 byte[]? aByte = alphaKind == 8 ? ab : null;
 
-                                for (int y = 0; y < Rows; y++)
+                                var setup = new AvifColorSetup(8, matrix, fullRange, 2, 0, prem, aBd, aFull);
+                                foreach (var output in new[] { AvifRgbOutput.Rgba8, AvifRgbOutput.Rgba16, AvifRgbOutput.Rgba8High })
                                 {
-                                    var expected = new byte[width * 4];
-                                    AvifDecoder.RenderRowRgba8<ushort, ushort>(yw, yStride, mono ? null : cbw, mono ? null : crw, cStride,
-                                        aRef, aStride, aBd, aFull, mono, subX, subY, in k8, prem, expected, width, 0, -y, width, y);
-
-                                    var bb = new byte[width * 4];
-                                    AvifDecoder.RenderRowRgba8<byte, byte>(yb, yStride, mono ? null : cbb, mono ? null : crb, cStride,
-                                        alphaKind == 10 ? null : aByte, aStride, aBd, aFull, mono, subX, subY, in k8, prem, bb, width, 0, -y, width, y);
-                                    var bw = new byte[width * 4];
-                                    AvifDecoder.RenderRowRgba8<byte, ushort>(yb, yStride, mono ? null : cbb, mono ? null : crb, cStride,
-                                        aRef, aStride, aBd, aFull, mono, subX, subY, in k8, prem, bw, width, 0, -y, width, y);
-                                    var wb = new byte[width * 4];
-                                    AvifDecoder.RenderRowRgba8<ushort, byte>(yw, yStride, mono ? null : cbw, mono ? null : crw, cStride,
-                                        alphaKind == 10 ? null : aByte, aStride, aBd, aFull, mono, subX, subY, in k8, prem, wb, width, 0, -y, width, y);
-
-                                    bw.ShouldBe(expected, what);
+                                    string w2 = $"{what} out={output}";
+                                    byte[] expected = RenderRect<ushort, ushort>(yw, mono ? null : cbw, mono ? null : crw, aRef,
+                                        width, Rows, yStride, cStride, aStride, mono, subX, subY, setup, output);
+                                    RenderRect<byte, ushort>(yb, mono ? null : cbb, mono ? null : crb, aRef,
+                                        width, Rows, yStride, cStride, aStride, mono, subX, subY, setup, output).ShouldBe(expected, w2);
                                     if (alphaKind != 10) // a byte alpha plane is never deeper than 8 bits
                                     {
-                                        bb.ShouldBe(expected, what);
-                                        wb.ShouldBe(expected, what);
-                                    }
-
-                                    var expected16 = new ushort[width * 4];
-                                    AvifDecoder.RenderRowRgba16<ushort, ushort>(yw, yStride, mono ? null : cbw, mono ? null : crw, cStride,
-                                        aRef, aStride, aBd, aFull, mono, subX, subY, in k16, prem, y, expected16);
-                                    var got16 = new ushort[width * 4];
-                                    AvifDecoder.RenderRowRgba16<byte, ushort>(yb, yStride, mono ? null : cbb, mono ? null : crb, cStride,
-                                        aRef, aStride, aBd, aFull, mono, subX, subY, in k16, prem, y, got16);
-                                    got16.ShouldBe(expected16, what);
-                                    if (alphaKind != 10)
-                                    {
-                                        var gotBB16 = new ushort[width * 4];
-                                        AvifDecoder.RenderRowRgba16<byte, byte>(yb, yStride, mono ? null : cbb, mono ? null : crb, cStride,
-                                            aByte, aStride, aBd, aFull, mono, subX, subY, in k16, prem, y, gotBB16);
-                                        gotBB16.ShouldBe(expected16, what);
+                                        RenderRect<byte, byte>(yb, mono ? null : cbb, mono ? null : crb, aByte,
+                                            width, Rows, yStride, cStride, aStride, mono, subX, subY, setup, output).ShouldBe(expected, w2);
+                                        RenderRect<ushort, byte>(yw, mono ? null : cbw, mono ? null : crw, aByte,
+                                            width, Rows, yStride, cStride, aStride, mono, subX, subY, setup, output).ShouldBe(expected, w2);
                                     }
                                 }
                             }
@@ -187,6 +164,170 @@ public sealed class AvifPixelOutputTests
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// The chroma upsampling kernel: the vector form plus its scalar tail writes what the scalar form writes alone,
+    /// for byte and ushort samples up to 12 bits, both sitings and every vertical weight pair.
+    /// </summary>
+    [Fact]
+    public void ChromaUpsampling_VectorEqualsScalar()
+    {
+        var rng = new Random(77);
+        foreach (int width in Widths.Concat([2, 3, 18, 200]))
+        {
+            int n = (width >> 1) + 2;
+            foreach (bool cosited in new[] { false, true })
+            {
+                foreach (var (wa, wb) in new[] { (4, 0), (3, 1), (1, 3), (2, 2) })
+                {
+                    string what = $"w={width} cosited={cosited} weights={wa},{wb}";
+                    var (_, aw) = Samples(rng, n, 4095);
+                    var (_, bw) = Samples(rng, n, 4095);
+                    var (ab, _) = Samples(rng, n);
+                    var (bb, _) = Samples(rng, n);
+                    var expectedW = new ushort[width];
+                    AvifChroma.UpsampleRowScalar<ushort>(aw, bw, wa, wb, cosited, expectedW, 0);
+                    var gotW = new ushort[width];
+                    AvifChroma.UpsampleRow<ushort>(aw, bw, wa, wb, cosited, gotW);
+                    gotW.ShouldBe(expectedW, what);
+                    var expectedB = new byte[width];
+                    AvifChroma.UpsampleRowScalar<byte>(ab, bb, wa, wb, cosited, expectedB, 0);
+                    var gotB = new byte[width];
+                    AvifChroma.UpsampleRow<byte>(ab, bb, wa, wb, cosited, gotB);
+                    gotB.ShouldBe(expectedB, what);
+                    if (Vector128.IsHardwareAccelerated)
+                    {
+                        var v = new ushort[width];
+                        int done = AvifChroma.UpsampleRowVector<ushort>(aw, bw, wa, wb, cosited, v);
+                        AvifChroma.UpsampleRowScalar<ushort>(aw, bw, wa, wb, cosited, v, done);
+                        v.ShouldBe(expectedW, what);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// A grid renders as the canvas its cells compose to, also near the cells' edges where chroma interpolates
+    /// across them, and every rectangle of it renders those pixels of the whole (what region decoding relies on).
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1, 0)]
+    [InlineData(1, 1, 2)]
+    [InlineData(1, 0, 0)]
+    [InlineData(0, 0, 0)]
+    public void GridCells_RenderAsTheComposedCanvas(int subX, int subY, int csp)
+    {
+        var rng = new Random(subX * 100 + subY * 10 + csp);
+        const int CellW = 10, CellH = 6, Cols = 3, Rows = 3, W = 27, H = 17; // the last column and row are cut
+        int ccw = CellW >> subX, cch = CellH >> subY;
+        var (_, y) = Samples(rng, Cols * CellW * Rows * CellH, 1023);
+        var (_, cb) = Samples(rng, Cols * ccw * Rows * cch, 1023);
+        var (_, cr) = Samples(rng, Cols * ccw * Rows * cch, 1023);
+        int yStride = Cols * CellW, cStride = Cols * ccw;
+        var setup = new AvifColorSetup(10, 1, false, 1, csp, false, 8, true);
+
+        var whole = AvifCanvas<ushort>.Single(W, H, yStride, Rows * CellH, subX, subY, monochrome: false);
+        whole.SetCell(0, y, yStride, cb, cr, cStride);
+        var grid = new AvifCanvas<ushort>(W, H, CellW, CellH, Cols, Rows, subX, subY, monochrome: false);
+        for (int i = 0; i < Cols * Rows; i++)
+        {
+            int gx = i % Cols, gy = i / Cols;
+            grid.SetCell(i, Cut(y, yStride, gx * CellW, gy * CellH, CellW, CellH), CellW,
+                Cut(cb, cStride, gx * ccw, gy * cch, ccw, cch), Cut(cr, cStride, gx * ccw, gy * cch, ccw, cch), ccw);
+        }
+
+        foreach (var output in new[] { AvifRgbOutput.Rgba8, AvifRgbOutput.Rgba16 })
+        {
+            var expected = RenderCanvas(whole, setup, output, 0, 0, W, H);
+            RenderCanvas(grid, setup, output, 0, 0, W, H).ShouldBe(expected, $"{output} whole grid");
+            int bpp = output == AvifRgbOutput.Rgba16 ? 8 : 4;
+            foreach (var (x0, y0, x1, y1) in new[] { (0, 0, 1, 1), (9, 5, 11, 7), (10, 6, 20, 12), (3, 2, 26, 16), (19, 11, 27, 17), (1, 0, 2, 17) })
+            {
+                var part = RenderCanvas(grid, setup, output, x0, y0, x1, y1);
+                for (int row = y0; row < y1; row++)
+                    part.AsSpan((row - y0) * (x1 - x0) * bpp, (x1 - x0) * bpp).ToArray()
+                        .ShouldBe(expected.AsSpan((row * W + x0) * bpp, (x1 - x0) * bpp).ToArray(), $"{output} ({x0},{y0})-({x1},{y1}) row {row}");
+            }
+        }
+
+        static ushort[] Cut(ushort[] plane, int stride, int x0, int y0, int w, int h)
+        {
+            var cell = new ushort[w * h];
+            for (int r = 0; r < h; r++)
+                plane.AsSpan((y0 + r) * stride + x0, w).CopyTo(cell.AsSpan(r * w));
+            return cell;
+        }
+    }
+
+    private static byte[] RenderCanvas(AvifCanvas<ushort> canvas, AvifColorSetup setup, AvifRgbOutput output, int x0, int y0, int x1, int y1)
+    {
+        var renderer = new AvifRenderer<ushort, ushort>(canvas, null, setup, output);
+        int w = x1 - x0, bpp = renderer.BytesPerPixel;
+        var dst = new byte[w * (y1 - y0) * bpp];
+        var placement = AvifPlacement.Identity(canvas.Width, canvas.Height).Cut(new Abstractions.PixelRect(x0, y0, w, y1 - y0));
+        renderer.Render(x0, y0, x1, y1, placement, dst, w * bpp, parallel: false);
+        return dst;
+    }
+
+    /// <summary>
+    /// YCgCo-R (matrix_coefficients 16 and 17) is lossless: RGB through H.273's forward equations (Co = R − B,
+    /// t = B + (Co ≫ 1), Cg = G − t, Y = t + (Cg ≫ 1)) decodes back exactly, at the RGB depth the matrix implies.
+    /// </summary>
+    [Theory]
+    [InlineData(16, 10)]
+    [InlineData(17, 9)]
+    [InlineData(16, 12)]
+    public void YCgCoR_RoundTripsExactly(int mc, int bitDepth)
+    {
+        int rgbDepth = bitDepth - (mc == 16 ? 2 : 1), rgbMax = (1 << rgbDepth) - 1, off = 1 << (bitDepth - 1);
+        var rng = new Random(mc * 100 + bitDepth);
+        const int W = 33, H = 3;
+        var rgb = new int[W * H * 3];
+        var y = new ushort[W * H];
+        var cb = new ushort[W * H];
+        var cr = new ushort[W * H];
+        for (int i = 0; i < W * H; i++)
+        {
+            int r = rng.Next(rgbMax + 1), g = rng.Next(rgbMax + 1), b = rng.Next(rgbMax + 1);
+            if (i < 8) (r, g, b) = ((i & 1) * rgbMax, ((i >> 1) & 1) * rgbMax, ((i >> 2) & 1) * rgbMax); // the corners
+            (rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]) = (r, g, b);
+            int co = r - b, t = b + (co >> 1), cg = g - t;
+            y[i] = (ushort)(t + (cg >> 1));
+            cb[i] = (ushort)(cg + off);
+            cr[i] = (ushort)(co + off);
+        }
+        var setup = new AvifColorSetup(bitDepth, mc, true, 1, 0, false, 8, true);
+        var rgba16 = MemoryMarshal.Cast<byte, ushort>(RenderRect<ushort, ushort>(y, cb, cr, null, W, H, W, W, W, false, 0, 0, setup, AvifRgbOutput.Rgba16));
+        for (int i = 0; i < W * H; i++)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                // Full range scales the RGB depth's codes to 16 bits: v · 65535 / rgbMax, rounded.
+                int expected = (int)Math.Round(rgb[i * 3 + c] * 65535.0 / rgbMax);
+                ((int)rgba16[i * 4 + c]).ShouldBe(expected, $"mc={mc} bd={bitDepth} pixel {i} channel {c}");
+            }
+        }
+    }
+
+    /// <summary>Renders a single-picture canvas (planes at the given strides) whole.</summary>
+    internal static byte[] RenderRect<TC, TA>(TC[] y, TC[]? cb, TC[]? cr, TA[]? a, int width, int rows, int yStride, int cStride,
+        int aStride, bool mono, int subX, int subY, AvifColorSetup setup, AvifRgbOutput output)
+        where TC : unmanaged where TA : unmanaged
+    {
+        var color = AvifCanvas<TC>.Single(width, rows, width, rows, subX, subY, mono);
+        color.SetCell(0, y, yStride, cb, cr, cStride);
+        AvifCanvas<TA>? alpha = null;
+        if (a is not null)
+        {
+            alpha = AvifCanvas<TA>.Single(width, rows, width, rows, 0, 0, monochrome: true);
+            alpha.SetCell(0, a, aStride, null, null, 0);
+        }
+        var renderer = new AvifRenderer<TC, TA>(color, alpha, setup, output);
+        var dst = new byte[width * rows * renderer.BytesPerPixel];
+        renderer.Render(0, 0, width, rows, AvifPlacement.Identity(width, rows), dst, width * renderer.BytesPerPixel, parallel: false);
+        return dst;
     }
 
     /// <summary>Plane output (and grid assembly) widen byte samples into the public ushort planes.</summary>

@@ -210,8 +210,17 @@ public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDeco
 
         try
         {
-            var raster = DecodeContainerToRaster(data, container, colorEncoding, metadata, cancellationToken);
-            return DecodeOptions.Apply(raster, options);
+            // A region is decoded natively: only the grid cells it needs are decoded, only its pixels converted. A
+            // scale boxes the pixels its region's boxes cover (all of them without a region).
+            int factor = options?.ScaleDenominator ?? 1;
+            PixelRect? region = options?.Region;
+            if (factor > 1 && region is { } scaledRegion)
+                region = BoxDownscaler.GetSourceRect(scaledRegion, size.Width, size.Height, factor);
+            var raster = DecodeContainerToRaster(data, container, colorEncoding, metadata, cancellationToken, region);
+            if (factor == 1)
+                return raster;
+            using (raster)
+                return BoxDownscaler.Downscale(raster, factor, pool: options!.Pool);
         }
         catch (Exception e) when (e is ArgumentException or OverflowException)
         {
@@ -247,14 +256,14 @@ public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDeco
 
         try
         {
-            if (options is null || options.IsFullImage)
+            if (options is null || options.ScaleDenominator == 1)
             {
-                DecodeContainerInto(data, container, destination, rowStride, format, cancellationToken);
+                // The region (or the whole image) straight into the destination.
+                DecodeContainerInto(data, container, destination, rowStride, format, options?.Region, cancellationToken);
                 return true;
             }
-            using var full = DecodeContainerToRaster(data, container, colorEncoding, ImageMetadata.Empty, cancellationToken);
-            using var final = DecodeOptions.Apply(full, options);
-            return final.TryCopyTo(destination, rowStride, format);
+            using var scaled = Decode(data, options, cancellationToken);
+            return scaled.TryCopyTo(destination, rowStride, format);
         }
         catch (Exception e) when (e is InvalidDataException or ArgumentException or OverflowException)
         {
@@ -344,64 +353,57 @@ public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDeco
         AvifContainer container,
         ColorEncoding colorEncoding,
         ImageMetadata metadata,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        PixelRect? region = null)
     {
-        var (w, h) = container.DisplaySize();
+        var (w, h) = region is { } r ? (r.Width, r.Height) : container.DisplaySize();
         int depth = container.BitDepth;
         bool hasAlpha = container.HasAlpha;
         bool wide = depth > 8;
         int channels = hasAlpha ? 4 : 3;
-
-        if (!wide)
+        var format = (wide, hasAlpha) switch
         {
-            var rgba = new byte[checked((long)w * h * 4)];
-            AvifDecoder.DecodeContainerToRgba8(data, container, rgba, w, h, cancellationToken);
-            if (hasAlpha)
-                return RasterImage.Wrap(w, h, 4, SampleFormat.UInt8, rgba, colorEncoding, metadata: metadata);
-
-            var rgb = new byte[checked((long)w * h * 3)];
-            PixelConverter.Convert(rgba, w * 4, PixelFormat.Rgba32, rgb, w * 3, PixelFormat.Rgb24, w, h);
-            return RasterImage.Wrap(w, h, 3, SampleFormat.UInt8, rgb, colorEncoding, metadata: metadata);
-        }
-
-        var rgba16Bytes = new byte[checked((long)w * h * 4 * sizeof(ushort))];
-        var rgba16 = MemoryMarshal.Cast<byte, ushort>(rgba16Bytes.AsSpan());
-        AvifDecoder.DecodeContainerToRgba16(data, container, rgba16, w, h, cancellationToken);
-        if (hasAlpha)
-            return RasterImage.Wrap(w, h, 4, SampleFormat.UInt16, rgba16Bytes, colorEncoding, bitDepth: depth < 16 ? depth : 0, metadata: metadata);
-
-        var rgb16Bytes = new byte[checked((long)w * h * 3 * sizeof(ushort))];
-        PixelConverter.Convert(rgba16Bytes, w * 8, PixelFormat.Rgba64, rgb16Bytes, w * 6, PixelFormat.Rgb48, w, h);
-        return RasterImage.Wrap(w, h, 3, SampleFormat.UInt16, rgb16Bytes, colorEncoding, bitDepth: depth < 16 ? depth : 0, metadata: metadata);
+            (false, true) => PixelFormat.Rgba32,
+            (false, false) => PixelFormat.Rgb24,
+            (true, true) => PixelFormat.Rgba64,
+            _ => PixelFormat.Rgb48,
+        };
+        var pixels = new byte[checked((long)w * h * format.BytesPerPixel)];
+        DecodeContainerInto(data, container, pixels, w * format.BytesPerPixel, format, region, cancellationToken);
+        return RasterImage.Wrap(w, h, channels, wide ? SampleFormat.UInt16 : SampleFormat.UInt8, pixels, colorEncoding,
+            bitDepth: wide && depth < 16 ? depth : 0, metadata: metadata);
     }
 
     /// <summary>
-    /// The whole image straight into a <c>TryDecodeInto</c> destination (laid out by
-    /// <see cref="PixelConverter.TryGetLayout"/>): decoded to RGBA (8-bit straight into the destination when it is
-    /// packed <see cref="PixelFormat.Rgba32"/>), then converted once. The RGBA of an image without alpha is opaque,
-    /// so converting it gives what converting the RGB raster of <see cref="DecodeContainerToRaster"/> gives.
+    /// The whole image, or <paramref name="region"/> of it, straight into a <c>TryDecodeInto</c> destination (laid
+    /// out by <see cref="PixelConverter.TryGetLayout"/>): rendered to RGBA8 (8-bit) or RGBA16 (deeper) and converted
+    /// to <paramref name="format"/> row by row as it is rendered, so no image-sized intermediate exists, except under
+    /// <c>clap</c> / <c>irot</c> / <c>imir</c>, whose RGBA (of the region) is converted once at the end, and for an
+    /// <c>iovl</c> overlay, which is composed whole.
+    /// Converting each row gives what converting the whole RGBA gives; the RGBA of an image without alpha is opaque.
     /// </summary>
     private static void DecodeContainerInto(ReadOnlySpan<byte> data, AvifContainer container, Span<byte> destination,
-        int rowStride, PixelFormat format, CancellationToken cancellationToken)
+        int rowStride, PixelFormat format, PixelRect? region, CancellationToken cancellationToken)
     {
-        var (w, h) = container.DisplaySize();
-        if (container.BitDepth <= 8)
+        var (w, h) = region is { } r ? (r.Width, r.Height) : container.DisplaySize();
+        bool wide = container.BitDepth > 8;
+        var output = wide ? AvifRgbOutput.Rgba16 : AvifRgbOutput.Rgba8;
+        var source = wide ? PixelFormat.Rgba64 : PixelFormat.Rgba32;
+        if (format == source)
         {
-            int row = w * 4;
-            if (format == PixelFormat.Rgba32 && rowStride == row)
-            {
-                AvifDecoder.DecodeContainerToRgba8(data, container, destination[..checked(row * h)], w, h, cancellationToken);
-                return;
-            }
-            var rgba = GC.AllocateUninitializedArray<byte>(checked(row * h));
-            AvifDecoder.DecodeContainerToRgba8(data, container, rgba, w, h, cancellationToken);
-            PixelConverter.Convert(rgba, row, PixelFormat.Rgba32, destination, rowStride, format, w, h);
+            AvifDecoder.DecodeContainerRgba(data, container, output, destination, rowStride, region, convertTo: null, cancellationToken);
             return;
         }
-
-        var rgba16 = GC.AllocateUninitializedArray<byte>(checked(w * h * 4 * sizeof(ushort)));
-        AvifDecoder.DecodeContainerToRgba16(data, container, MemoryMarshal.Cast<byte, ushort>(rgba16.AsSpan()), w, h, cancellationToken);
-        PixelConverter.Convert(rgba16, w * 8, PixelFormat.Rgba64, destination, rowStride, format, w, h);
+        if (container.Transforms.Count == 0 || container.Overlay is not null)
+        {
+            // An overlay is composed whole and its region converted on the way out.
+            AvifDecoder.DecodeContainerRgba(data, container, output, destination, rowStride, region, format, cancellationToken);
+            return;
+        }
+        int row = w * source.BytesPerPixel;
+        var rgba = new byte[checked((long)row * h)];
+        AvifDecoder.DecodeContainerRgba(data, container, output, rgba, row, region, convertTo: null, cancellationToken);
+        PixelConverter.Convert(rgba, row, source, destination, rowStride, format, w, h);
     }
 
     private static bool HasSdrGainMap(AvifContainer container) =>

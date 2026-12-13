@@ -36,6 +36,12 @@ public sealed class AvifFuzzTests
         ("photo-night-1280x720-filmgrain-8b.avif", 1),
         ("color-fuji-1280x720-gainmap-tmap.avif", 1),
         ("photo-mangrove-1600x1200-superres.avif", 1),
+        ("container-grid-1500x990-3x2-crop.avif", 1),
+        ("anim-cov-resize-176x112-10f.avif", 2),
+        ("anim-cov-sframe-160x96-12f.avif", 2),
+        ("anim-cov-12b-422-160x96-8f.avif", 2),
+        ("anim-cov-superres-192x112-8f.avif", 2),
+        ("anim-cov-intraonly-svt-192x128-12f.avif", 2),
     ];
 
     private static readonly TimeSpan CaseLimit = TimeSpan.FromSeconds(15);
@@ -142,6 +148,17 @@ public sealed class AvifFuzzTests
                     var format = PixelConverterTests.Formats[layout];
                     var dst = new byte[(long)info.Width * info.Height * format.BytesPerPixel];
                     ImageCodecs.TryDecodeInto(data, dst, 0, format);
+
+                    // A region (native for grids: only the cells it needs are decoded), placed by the case's layout.
+                    int rw = Math.Max(1, info.Width / 3), rh = Math.Max(1, info.Height / 3);
+                    var region = new PixelRect((layout * 7) % (info.Width - rw + 1), (layout * 5) % (info.Height - rh + 1), rw, rh);
+                    var regionOptions = new DecodeOptions { Region = region };
+                    if (AvifImageDecoder.TryDecode(data, out var part, regionOptions))
+                    {
+                        using (part)
+                            (part.Width, part.Height).ShouldBe((rw, rh), context);
+                    }
+                    AvifImageDecoder.TryDecodeInto(data, dst, 0, format, regionOptions);
 
                     if (AvifImageDecoder.TryOpenFrames(data, out var reader))
                     {

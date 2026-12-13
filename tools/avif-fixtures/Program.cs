@@ -567,6 +567,57 @@ unsafe
     });
 
     // =========================================================================
+    // GROUP E: Small coverage sequences — AV1 tools no other fixture reaches (each a few KB, a few frames)
+    // =========================================================================
+
+    // Its frames are coded smaller than the sequence: libavif scales them to the track size (AV1 leaves that to the
+    // application), so the golden row written here is replaced by dav1d's own output (Oracle/avif/README.md).
+    Build("E", "anim-cov-resize-176x112-10f.avif", "10f SVT-AV1 fixed resize, key and inter frames at different sizes: scaled-reference motion compensation", () =>
+    {
+        byte[] frames = SourceImages.RenderPanZoomPhotoRgb8(almsee, 176, 112, 10);
+        return EncodeSequence(frames, 176, 112, 10, depth: 8, yuvFormat: AVIF_PIXEL_FORMAT_YUV420,
+            quality: 70, speed: 8, threads: 1, timescale: 1000, frameDurationsMs: null, defaultDurationMs: 100,
+            repetitionCount: AVIF_REPETITION_COUNT_INFINITE,
+            csOptions: [("resize-mode", "1"), ("resize-denom", "12"), ("resize-kf-denom", "9")], codec: AVIF_CODEC_CHOICE_SVT, keyframeInterval: 0);
+    });
+
+    Build("E", "anim-cov-sframe-160x96-12f.avif", "12f SVT-AV1 S-frames (frame_type SWITCH, error resilient)", () =>
+    {
+        byte[] frames = SourceImages.RenderPanZoomPhotoRgb8(fuji, 160, 96, 12);
+        return EncodeSequence(frames, 160, 96, 12, depth: 8, yuvFormat: AVIF_PIXEL_FORMAT_YUV420,
+            quality: 70, speed: 8, threads: 1, timescale: 1000, frameDurationsMs: null, defaultDurationMs: 100,
+            repetitionCount: AVIF_REPETITION_COUNT_INFINITE,
+            csOptions: [("sframe-dist", "4"), ("sframe-mode", "1")], codec: AVIF_CODEC_CHOICE_SVT, keyframeInterval: 0);
+    });
+
+    Build("E", "anim-cov-12b-422-160x96-8f.avif", "8f 12-bit 4:2:2 inter (Profile 2)", () =>
+    {
+        byte[] frames = SourceImages.RenderPanZoomPhotoRgb8(mangrove, 160, 96, 8);
+        return EncodeSequence(frames, 160, 96, 8, depth: 12, yuvFormat: AVIF_PIXEL_FORMAT_YUV422,
+            quality: 70, speed: 6, threads: 1, timescale: 1000, frameDurationsMs: null, defaultDurationMs: 100,
+            repetitionCount: AVIF_REPETITION_COUNT_INFINITE,
+            csOptions: [("enable-obmc", "1"), ("enable-warped-motion", "1")]);
+    });
+
+    Build("E", "anim-cov-superres-192x112-8f.avif", "8f superres on every frame, inter included", () =>
+    {
+        byte[] frames = SourceImages.RenderMandelbrotZoomDirectRgb8(192, 112, 8);
+        return EncodeSequence(frames, 192, 112, 8, depth: 10, yuvFormat: AVIF_PIXEL_FORMAT_YUV420,
+            quality: 70, speed: 6, threads: 1, timescale: 1000, frameDurationsMs: null, defaultDurationMs: 100,
+            repetitionCount: AVIF_REPETITION_COUNT_INFINITE,
+            csOptions: [("superres-mode", "1"), ("superres-denom", "12"), ("superres-kf-denom", "10")], codec: AVIF_CODEC_CHOICE_SVT, keyframeInterval: 0);
+    });
+
+    Build("E", "anim-cov-intraonly-svt-192x128-12f.avif", "12f SVT-AV1 open GOP: intra-only (CRA) frames", () =>
+    {
+        byte[] frames = SourceImages.RenderPanZoomPhotoRgb8(teatro, 192, 128, 12);
+        return EncodeSequence(frames, 192, 128, 12, depth: 8, yuvFormat: AVIF_PIXEL_FORMAT_YUV420,
+            quality: 70, speed: 8, threads: 1, timescale: 1000, frameDurationsMs: null, defaultDurationMs: 100,
+            repetitionCount: AVIF_REPETITION_COUNT_INFINITE,
+            csOptions: [("irefresh-type", "1"), ("keyint", "4")], codec: AVIF_CODEC_CHOICE_SVT, keyframeInterval: 0);
+    });
+
+    // =========================================================================
     // Write summary report & avif-golden.tsv (only when full run without filter)
     // =========================================================================
     long totalBytes = records.Sum(r => r.Bytes);
@@ -575,6 +626,13 @@ unsafe
     foreach (var grp in records.GroupBy(r => r.Group))
         Console.WriteLine($"  Group {grp.Key}: {grp.Count(),2} files, {grp.Sum(x => x.Bytes) / (1024.0 * 1024.0),6:F2} MB");
 
+    if (filter is not null)
+    {
+        // A filtered run leaves avif-golden.tsv alone: its rows go to out/ for review and merging.
+        WriteGoldenTsv(Path.Combine(workDir, "golden-partial.tsv"), records);
+        WriteManifestJson(Path.Combine(workDir, "manifest-partial.tsv"), records);
+        Console.WriteLine($"Wrote {Path.Combine(workDir, "golden-partial.tsv")}");
+    }
     if (filter is null)
     {
         WriteGoldenTsv(Path.Combine(outDir, "avif-golden.tsv"), records);
@@ -686,19 +744,19 @@ unsafe
 
     byte[] EncodeSequence(byte[] allFramesRgb, int w, int h, int frameCount, int depth, int yuvFormat,
         int quality, int speed, int threads, ulong timescale, ulong[]? frameDurationsMs, ulong defaultDurationMs,
-        int repetitionCount, (string Key, string Value)[]? csOptions = null)
+        int repetitionCount, (string Key, string Value)[]? csOptions = null, int codec = AVIF_CODEC_CHOICE_AOM, int keyframeInterval = 30)
     {
         AvifEncoder* enc = avifEncoderCreate();
         AvifRWData output = default;
         try
         {
-            enc->CodecChoice = AVIF_CODEC_CHOICE_AOM;
+            enc->CodecChoice = codec;
             enc->MaxThreads = threads;
             enc->Speed = speed;
             enc->Quality = quality;
             enc->Timescale = timescale;
             enc->RepetitionCount = repetitionCount;
-            enc->KeyframeInterval = 30;
+            enc->KeyframeInterval = keyframeInterval;
             if (csOptions is not null)
                 foreach (var (k, v) in csOptions)
                     Check(avifEncoderSetCodecSpecificOption(enc, k, v), $"seq csOption {k}={v}", &enc->Diag);

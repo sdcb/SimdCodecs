@@ -60,9 +60,19 @@ public sealed class AvifTests
         "container-layered-a1lx-a1op-1280x720.avif",
     ];
 
-    /// <summary>All 5 animated AVIF sequences (<c>avis</c>) in <c>avif-golden.tsv</c>.</summary>
+    /// <summary>
+    /// The animated AVIF sequences (<c>avis</c>) in <c>avif-golden.tsv</c>: five full-size ones and five tiny
+    /// <c>anim-cov-*</c> ones (a few KB each) for AV1 tools no other fixture reaches: frames resized against their
+    /// references (scaled motion compensation), S-frames, 12-bit 4:2:2 inter, superres in inter frames, and
+    /// intra-only frames.
+    /// </summary>
     private static readonly string[] AnimatedFixtures =
     [
+        "anim-cov-resize-176x112-10f.avif",
+        "anim-cov-sframe-160x96-12f.avif",
+        "anim-cov-12b-422-160x96-8f.avif",
+        "anim-cov-superres-192x112-8f.avif",
+        "anim-cov-intraonly-svt-192x128-12f.avif",
         "anim-alltools-320x240-8f.avif",
         "anim-alpha-640x360-24f-varfps.avif",
         "anim-mandelbrot-1280x720-60f-inter.avif",
@@ -141,7 +151,7 @@ public sealed class AvifTests
             {
                 int theirs = input[i * 4 + c] >> 8;
                 int mine = ourPixels[i * 4 + c];
-                // Allow small chroma-upsampling / matrix rounding diff vs libavif/ImageMagick (nearest vs bilinear chroma).
+                // ImageMagick's AVIF delegate upsamples chroma its own way (ours is bilinear, like libavif's).
                 int tol = c == 3 ? 2 : 12;
                 if (Math.Abs(theirs - mine) > tol)
                 {
@@ -150,9 +160,11 @@ public sealed class AvifTests
                 }
             }
         }
-        // On real photos nearest vs bilinear chroma can differ > 12 on a tiny fraction of sharp colour edges;
+        // On real photos the upsampling filters can differ > 12 on a tiny fraction of sharp colour edges;
         // verify < 1% of sampled channels exceed tol (and alpha has 0 mismatches).
         double rate = (double)mismatches / ((w * h / step + 1) * channels);
+        if (w * h < 4096)
+            return; // a rate means nothing over a few pixels; AvifRgbOracleTests checks them against libavif
         rate.ShouldBeLessThan(0.01, first is { } f
             ? $"{fixture}: {mismatches} samples ({rate:P2}) differ > tol, first ch {f.Ch} at ({f.X},{f.Y}): ours={f.Ours}, Magick={f.Theirs}"
             : "");
@@ -209,8 +221,9 @@ public sealed class AvifTests
     }
 
     /// <summary>
-    /// Frames render straight from the decoded picture, row by row, into the destination format. The oracle converts
-    /// the frame's planes pixel by pixel with the scalar <see cref="AvifColor"/> formulas, then to each format.
+    /// Frames render straight from the decoded picture, row by row, into the destination format. The oracle upsamples
+    /// the frame's chroma by <see cref="BilinearChroma"/>, converts pixel by pixel with the scalar
+    /// <see cref="AvifColor"/> formulas, then to each format.
     /// </summary>
     [Theory]
     [MemberData(nameof(Animated))]
@@ -228,6 +241,15 @@ public sealed class AvifTests
             {
                 var planes = planesDecoder.DecodeFramePlanes(data, i, ct);
                 int w = planes.Width, h = planes.Height;
+                if ((w, h) != (seq.Width, seq.Height))
+                {
+                    // A resized frame (AV1 leaves scaling it to the presentation size to the application): refused,
+                    // never rendered into part of the canvas.
+                    var into = new byte[seq.Width * seq.Height * 4];
+                    reader!.TryDecodeFrameInto(i, into, 0, Abstractions.PixelFormat.Rgba32, cancellationToken: ct).ShouldBeFalse($"{fixture} #{i}");
+                    reader.TryDecodeFrame(i, out _, cancellationToken: ct).ShouldBeFalse($"{fixture} #{i}");
+                    continue;
+                }
                 bool wide = planes.BitDepth > 8;
                 var source = wide ? Abstractions.PixelFormat.Rgba64 : Abstractions.PixelFormat.Rgba32;
                 byte[] rgba = PerPixelRgba(planes, wide);
@@ -257,17 +279,19 @@ public sealed class AvifTests
 
         static byte[] PerPixelRgba(AvifDecodedPlanes p, bool wide)
         {
-            int w = p.Width, h = p.Height, cw = (w + p.SubsamplingX) >> p.SubsamplingX;
+            int w = p.Width, h = p.Height, cw = (w + p.SubsamplingX) >> p.SubsamplingX, ch = (h + p.SubsamplingY) >> p.SubsamplingY;
+            var cbUp = p.Monochrome ? null : BilinearChroma(p.Cb!, cw, ch, w, h, p.SubsamplingX, p.SubsamplingY, p.ChromaSamplePosition);
+            var crUp = p.Monochrome ? null : BilinearChroma(p.Cr!, cw, ch, w, h, p.SubsamplingX, p.SubsamplingY, p.ChromaSamplePosition);
             var bytes = new byte[w * h * (wide ? 8 : 4)];
             var rgba16 = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(bytes.AsSpan());
-            var k8 = AvifColor.For(p.MatrixCoefficients, p.FullRange, p.BitDepth);
-            var k16 = AvifColor.For16(p.MatrixCoefficients, p.FullRange, p.BitDepth);
+            var k8 = AvifColor.For(p.MatrixCoefficients, p.FullRange, p.BitDepth, p.ColourPrimaries);
+            var k16 = AvifColor.For16(p.MatrixCoefficients, p.FullRange, p.BitDepth, p.ColourPrimaries);
             for (int y = 0; y < h; y++)
             {
                 for (int x = 0; x < w; x++)
                 {
-                    int i = y * w + x, c = (y >> p.SubsamplingY) * cw + (x >> p.SubsamplingX);
-                    ushort cb = p.Monochrome ? (ushort)0 : p.Cb![c], cr = p.Monochrome ? (ushort)0 : p.Cr![c];
+                    int i = y * w + x;
+                    ushort cb = p.Monochrome ? (ushort)0 : cbUp![i], cr = p.Monochrome ? (ushort)0 : crUp![i];
                     if (wide)
                     {
                         ushort a = p.Alpha is null ? (ushort)65535 : AvifColor.SampleAlphaTo16(p.Alpha[i], p.AlphaBitDepth, p.AlphaFullRange);
@@ -284,6 +308,39 @@ public sealed class AvifTests
             }
             return bytes;
         }
+    }
+
+    /// <summary>
+    /// Chroma at every luma position, written from the definition rather than from the renderer's kernels: per axis a
+    /// subsampled luma position takes ¼ / ¾ of its two nearest chroma samples (centred siting) or the sample itself
+    /// and the mean of the two (co-sited: <c>chroma_sample_position</c> 1 horizontally, 2 both ways, 4:2:0 only);
+    /// samples past the plane's edge repeat it, and the product of the two axes' weights rounds once, in sixteenths.
+    /// </summary>
+    internal static ushort[] BilinearChroma(ushort[] c, int cw, int ch, int w, int h, int subX, int subY, int csp)
+    {
+        bool coX = subX == 1 && subY == 1 && csp is 1 or 2, coY = subX == 1 && subY == 1 && csp == 2;
+        static (int A, int Wa, int B, int Wb) Taps(int pos, int sub, bool cosited, int n)
+        {
+            if (sub == 0) return (pos, 4, pos, 0);
+            int k = pos >> 1;
+            (int a, int wa, int b, int wb) = cosited
+                ? (pos & 1) == 0 ? (k, 4, k, 0) : (k, 2, k + 1, 2)
+                : (pos & 1) == 0 ? (k - 1, 1, k, 3) : (k, 3, k + 1, 1);
+            return (Math.Clamp(a, 0, n - 1), wa, Math.Clamp(b, 0, n - 1), wb);
+        }
+        var up = new ushort[w * h];
+        for (int y = 0; y < h; y++)
+        {
+            var ty = Taps(y, subY, coY, ch);
+            for (int x = 0; x < w; x++)
+            {
+                var tx = Taps(x, subX, coX, cw);
+                int sum = ty.Wa * (tx.Wa * c[ty.A * cw + tx.A] + tx.Wb * c[ty.A * cw + tx.B])
+                        + ty.Wb * (tx.Wa * c[ty.B * cw + tx.A] + tx.Wb * c[ty.B * cw + tx.B]);
+                up[y * w + x] = (ushort)((sum + 8) >> 4);
+            }
+        }
+        return up;
     }
 
     [Fact]
@@ -690,7 +747,7 @@ public sealed class AvifTests
     private static string FixturePath(string fileName) =>
         Path.Combine(AppContext.BaseDirectory, "Fixtures", "avif", fileName);
 
-    private static byte[] ReadFixture(string fileName)
+    internal static byte[] ReadFixture(string fileName)
     {
         string path = FixturePath(fileName);
         if (!File.Exists(path))

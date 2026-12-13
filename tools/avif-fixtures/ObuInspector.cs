@@ -32,6 +32,10 @@ internal static class ObuInspector
         public bool HasInter;
         public bool HasWarpedMotion;
         public bool HasScreenContentTools;
+        public bool HasSwitchFrame;
+        public bool HasIntraOnly;
+        public bool HasErrorResilientInter;
+        public bool HasFrameSizeOverride;
         public int FrameHeadersParsed;
         public HashSet<string> Boxes = [];
 
@@ -52,6 +56,10 @@ internal static class ObuInspector
             if (HasLoopRestoration) tags.Add("lr");
             if (HasInter) tags.Add("inter");
             if (HasWarpedMotion) tags.Add("warped");
+            if (HasSwitchFrame) tags.Add("sframe");
+            if (HasIntraOnly) tags.Add("intraonly");
+            if (HasErrorResilientInter) tags.Add("errres");
+            if (HasFrameSizeOverride) tags.Add("sizeoverride");
             foreach (var b in new[] { "grid", "iovl", "iden", "auxl", "prem", "clap", "irot", "imir", "tmap", "a1lx", "a1op", "clli", "Exif", "thmb", "moov" })
                 if (Boxes.Contains(b)) tags.Add(b);
             return string.Join(",", tags);
@@ -408,6 +416,9 @@ internal static class ObuInspector
             else errorResilient = br.B();
         }
         if (!frameIsIntra) s.HasInter = true;
+        if (frameType == 3) s.HasSwitchFrame = true;
+        if (frameType == 2) s.HasIntraOnly = true;
+        if (frameType == 1 && errorResilient) s.HasErrorResilientInter = true;
         if (seq.FilmGrainPresent) s.HasFilmGrain = true;
         if (seq.EnableWarpedMotion && !frameIsIntra) s.HasWarpedMotion = true;
 
@@ -420,6 +431,7 @@ internal static class ObuInspector
         }
         if (seq.FrameIdNumbersPresent) br.F(seq.DeltaFrameIdLen + seq.AdditionalFrameIdLen);
         bool frameSizeOverride = !seq.ReducedStill && (frameType == 3 || br.B());
+        if (frameSizeOverride && frameType != 3) s.HasFrameSizeOverride = true;
         if (seq.EnableOrderHint) br.F(seq.OrderHintBits);
         if (!frameIsIntra && !errorResilient) br.F(3); // primary_ref_frame
         if (!seq.ReducedStill && !(frameType == 0 && showFrame)) br.F(8); // refresh_frame_flags

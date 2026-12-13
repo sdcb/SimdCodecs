@@ -10,98 +10,177 @@ namespace Sdcb.SimdCodecs.Avif;
 /// YCbCr / monochrome + optional alpha → RGBA8 conversion for decoded AVIF images.
 /// Uses exact fixed-point integer arithmetic (matching the repo's frozen conversion model).
 /// </summary>
+/// <remarks>
+/// The matrix coefficients follow ITU-T H.273 (07/2024), Table 4: KR / KB for 1, 4 to 7 and 9, derived from the colour
+/// primaries (equations 39 to 44) for 12; GBR for 0 (equations 48 to 50), YCgCo for 8 (inverse equations 54 to 57: AV1
+/// codes luma and chroma at one bit depth) and YCgCo-Re / YCgCo-Ro for 16 / 17 (inverse equations 62 to 65, the RGB
+/// bit depth 2 / 1 below the coded one, equations 24 / 25). 2 (unspecified) and the reserved values take BT.601's.
+/// The constant-luminance and nonlinear systems (10, 11, 13, 14, 15) are not supported: converting them is an
+/// <see cref="InvalidDataException"/>, as it is for libavif, rather than a quietly wrong colour.
+/// </remarks>
 internal static class AvifColor
 {
-    internal readonly record struct Coefficients(
-        int YOffset, int COffset, int Y, int CrR, int CbG, int CrG, int CbB, bool Identity);
-
-    internal static Coefficients For(int matrixCoefficients, bool fullRange, int bitDepth)
+    /// <summary>How a <see cref="Coefficients"/> set turns samples into R, G, B.</summary>
+    internal enum MatrixKind : byte
     {
-        int scale = 1 << (bitDepth - 8);
-        double yMul, cMul;
-        int yOffset;
-        if (fullRange)
-        {
-            yMul = cMul = 255.0 / ((1 << bitDepth) - 1);
-            yOffset = 0;
-        }
-        else
-        {
-            yMul = 255.0 / (219 * scale);
-            cMul = 255.0 / (224 * scale);
-            yOffset = 16 * scale;
-        }
-        int cOffset = 1 << (bitDepth - 1);
-
-        if (matrixCoefficients == 0)
-            return new Coefficients(yOffset, yOffset, Fixed(yMul), 0, 0, 0, 0, true);
-
-        var (kr, kb) = matrixCoefficients switch
-        {
-            1 => (0.2126, 0.0722),
-            4 => (0.30, 0.11),
-            7 => (0.212, 0.087),
-            9 or 10 => (0.2627, 0.0593),
-            _ => (0.299, 0.114),
-        };
-        double kg = 1.0 - kr - kb;
-        return new Coefficients(
-            yOffset,
-            cOffset,
-            Fixed(yMul),
-            Fixed(2 * (1 - kr) * cMul),
-            Fixed(2 * kb * (1 - kb) / kg * cMul),
-            Fixed(2 * kr * (1 - kr) / kg * cMul),
-            Fixed(2 * (1 - kb) * cMul),
-            false);
+        /// <summary>Y + KR / KB chroma terms: the row kernels' formula.</summary>
+        YCbCr,
+        /// <summary>G = Y, B = Cb, R = Cr (matrix 0).</summary>
+        Identity,
+        /// <summary>YCgCo (matrix 8).</summary>
+        YCgCo,
+        /// <summary>The lifting YCgCo-R (matrices 16 and 17).</summary>
+        YCgCoR,
     }
 
-    internal readonly record struct Coefficients16(
-        int YOffset, int COffset, int Y, int CrR, int CbG, int CrG, int CbB, bool Identity);
-
-    internal static Coefficients16 For16(int matrixCoefficients, bool fullRange, int bitDepth)
+    /// <summary>
+    /// Fixed-point conversion constants (16 fraction bits). For <see cref="MatrixKind.YCbCr"/>: <c>Y</c> scales luma
+    /// above <c>YOffset</c>, the four chroma terms scale Cb / Cr around <c>COffset</c>. For the other kinds the R, G, B
+    /// integers (at most <c>RgbMax</c>) come first, and <c>Y</c> / <c>YOffset</c> scale each of them to the output.
+    /// </summary>
+    internal readonly record struct Coefficients(
+        int YOffset, int COffset, int Y, int CrR, int CbG, int CrG, int CbB, MatrixKind Kind = MatrixKind.YCbCr, int RgbMax = 0)
     {
+        internal bool Identity => Kind == MatrixKind.Identity;
+        /// <summary>Whether the row kernels apply; the other kinds convert pixel by pixel.</summary>
+        internal bool RowKernels => Kind == MatrixKind.YCbCr;
+    }
+
+    /// <summary>The 16-bit output's constants: as <see cref="Coefficients"/>, with 14 fraction bits.</summary>
+    internal readonly record struct Coefficients16(
+        int YOffset, int COffset, int Y, int CrR, int CbG, int CrG, int CbB, MatrixKind Kind = MatrixKind.YCbCr, int RgbMax = 0)
+    {
+        internal bool Identity => Kind == MatrixKind.Identity;
+        internal bool RowKernels => Kind == MatrixKind.YCbCr;
+    }
+
+    private readonly record struct Setup(
+        int YOffset, int COffset, double YMul, double CrR, double CbG, double CrG, double CbB, MatrixKind Kind, int RgbMax);
+
+    internal static Coefficients For(int matrixCoefficients, bool fullRange, int bitDepth, int colourPrimaries = 2)
+    {
+        var s = Derive(matrixCoefficients, fullRange, bitDepth, colourPrimaries, 255.0);
+        return new Coefficients(s.YOffset, s.COffset, Fixed(s.YMul), Fixed(s.CrR), Fixed(s.CbG), Fixed(s.CrG), Fixed(s.CbB), s.Kind, s.RgbMax);
+    }
+
+    internal static Coefficients16 For16(int matrixCoefficients, bool fullRange, int bitDepth, int colourPrimaries = 2)
+    {
+        var s = Derive(matrixCoefficients, fullRange, bitDepth, colourPrimaries, 65535.0);
+        return new Coefficients16(s.YOffset, s.COffset, Fixed16(s.YMul), Fixed16(s.CrR), Fixed16(s.CbG), Fixed16(s.CrG), Fixed16(s.CbB), s.Kind, s.RgbMax);
+    }
+
+    private static Setup Derive(int matrixCoefficients, bool fullRange, int bitDepth, int colourPrimaries, double outMax)
+    {
+        var kind = matrixCoefficients switch
+        {
+            0 => MatrixKind.Identity,
+            8 => MatrixKind.YCgCo,
+            16 or 17 => MatrixKind.YCgCoR,
+            10 or 11 or 13 or 14 or 15 => throw new InvalidDataException(
+                $"AVIF matrix_coefficients {matrixCoefficients} (a constant-luminance or nonlinear system) is not supported."),
+            _ => MatrixKind.YCbCr,
+        };
+
+        if (kind != MatrixKind.YCbCr)
+        {
+            // R, G, B integers at the RGB bit depth (H.273 equations 23 to 25), scaled like luma (equations 27 to 35).
+            int rgbDepth = matrixCoefficients switch { 16 => bitDepth - 2, 17 => bitDepth - 1, _ => bitDepth };
+            if (rgbDepth < 1 || (!fullRange && rgbDepth < 8))
+                throw new InvalidDataException($"AVIF matrix_coefficients {matrixCoefficients} at {bitDepth} bits ({(fullRange ? "full" : "limited")} range) is not supported.");
+            int rgbMax = (1 << rgbDepth) - 1;
+            double mul = fullRange ? outMax / rgbMax : outMax / (219 << (rgbDepth - 8));
+            int off = fullRange ? 0 : 16 << (rgbDepth - 8);
+            int cOff = kind == MatrixKind.Identity ? off : 1 << (bitDepth - 1);
+            return new Setup(off, cOff, mul, 0, 0, 0, 0, kind, rgbMax);
+        }
+
         int scale = 1 << (bitDepth - 8);
         double yMul, cMul;
         int yOffset;
         if (fullRange)
         {
-            yMul = cMul = 65535.0 / ((1 << bitDepth) - 1);
+            yMul = cMul = outMax / ((1 << bitDepth) - 1);
             yOffset = 0;
         }
         else
         {
-            yMul = 65535.0 / (219 * scale);
-            cMul = 65535.0 / (224 * scale);
+            yMul = outMax / (219 * scale);
+            cMul = outMax / (224 * scale);
             yOffset = 16 * scale;
         }
         int cOffset = 1 << (bitDepth - 1);
-
-        if (matrixCoefficients == 0)
-            return new Coefficients16(yOffset, yOffset, Fixed16(yMul), 0, 0, 0, 0, true);
 
         var (kr, kb) = matrixCoefficients switch
         {
             1 => (0.2126, 0.0722),
             4 => (0.30, 0.11),
             7 => (0.212, 0.087),
-            9 or 10 => (0.2627, 0.0593),
+            9 => (0.2627, 0.0593),
+            12 => ChromaticityDerived(colourPrimaries),
             _ => (0.299, 0.114),
         };
         double kg = 1.0 - kr - kb;
-        return new Coefficients16(
-            yOffset,
-            cOffset,
-            Fixed16(yMul),
-            Fixed16(2 * (1 - kr) * cMul),
-            Fixed16(2 * kb * (1 - kb) / kg * cMul),
-            Fixed16(2 * kr * (1 - kr) / kg * cMul),
-            Fixed16(2 * (1 - kb) * cMul),
-            false);
+        return new Setup(yOffset, cOffset, yMul,
+            2 * (1 - kr) * cMul,
+            2 * kb * (1 - kb) / kg * cMul,
+            2 * kr * (1 - kr) / kg * cMul,
+            2 * (1 - kb) * cMul,
+            MatrixKind.YCbCr, 0);
+    }
+
+    /// <summary>
+    /// KR and KB of the chromaticity-derived matrix (H.273 equations 39 to 44) from the red, green, blue and white
+    /// chromaticities of <paramref name="colourPrimaries"/> (Table 2); unspecified or reserved primaries take BT.709's.
+    /// </summary>
+    internal static (double Kr, double Kb) ChromaticityDerived(int colourPrimaries)
+    {
+        // (xR, yR, xG, yG, xB, yB, xW, yW)
+        var (xR, yR, xG, yG, xB, yB, xW, yW) = colourPrimaries switch
+        {
+            4 => (0.67, 0.33, 0.21, 0.71, 0.14, 0.08, 0.310, 0.316),
+            5 => (0.64, 0.33, 0.29, 0.60, 0.15, 0.06, 0.3127, 0.3290),
+            6 or 7 => (0.630, 0.340, 0.310, 0.595, 0.155, 0.070, 0.3127, 0.3290),
+            8 => (0.681, 0.319, 0.243, 0.692, 0.145, 0.049, 0.310, 0.316),
+            9 => (0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290),
+            10 => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0 / 3, 1.0 / 3),
+            11 => (0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.314, 0.351),
+            12 => (0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290),
+            22 => (0.630, 0.340, 0.295, 0.605, 0.155, 0.077, 0.3127, 0.3290),
+            _ => (0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290),
+        };
+        double zR = 1 - (xR + yR), zG = 1 - (xG + yG), zB = 1 - (xB + yB), zW = 1 - (xW + yW);
+        double denominator = yW * (xR * (yG * zB - yB * zG) + xG * (yB * zR - yR * zB) + xB * (yR * zG - yG * zR));
+        double kr = yR * (xW * (yG * zB - yB * zG) + yW * (xB * zG - xG * zB) + zW * (xG * yB - xB * yG)) / denominator;
+        double kb = yB * (xW * (yR * zG - yG * zR) + yW * (xG * zR - xR * zG) + zW * (xR * yG - xG * yR)) / denominator;
+        return (kr, kb);
     }
 
     private static int Fixed(double value) => (int)Math.Round(value * 65536.0, MidpointRounding.AwayFromZero);
     private static int Fixed16(double value) => (int)Math.Round(value * 16384.0, MidpointRounding.AwayFromZero);
+
+    /// <summary>
+    /// R, G, B integers (each in [0, rgbMax]) of a <see cref="MatrixKind.YCgCo"/> or <see cref="MatrixKind.YCgCoR"/>
+    /// sample: H.273 equations 54 to 57, or 62 to 65.
+    /// </summary>
+    private static void YCgCoToRgb(MatrixKind kind, int ySample, int cbSample, int crSample, int cOffset, int rgbMax,
+        out int r, out int g, out int b)
+    {
+        int cg = cbSample - cOffset, co = crSample - cOffset;
+        if (kind == MatrixKind.YCgCo)
+        {
+            int t = ySample - cg;
+            g = Math.Clamp(ySample + cg, 0, rgbMax);
+            b = Math.Clamp(t - co, 0, rgbMax);
+            r = Math.Clamp(t + co, 0, rgbMax);
+        }
+        else
+        {
+            int t = ySample - (cg >> 1);
+            g = Math.Clamp(t + cg, 0, rgbMax);
+            b = Math.Clamp(t - (co >> 1), 0, rgbMax);
+            r = Math.Clamp(b + co, 0, rgbMax);
+        }
+    }
 
     internal static ushort SampleAlphaTo16(ushort sample, int alphaBitDepth, bool alphaFullRange)
     {
@@ -126,13 +205,20 @@ internal static class AvifColor
         {
             r = g = b = (int)Math.Clamp(((long)k.Y * luma + 8192) >> 14, 0, 65535);
         }
-        else if (k.Identity)
+        else if (k.Kind == MatrixKind.Identity)
         {
             int u = cbSample - k.COffset;
             int v = crSample - k.COffset;
             r = (int)Math.Clamp(((long)k.Y * v + 8192) >> 14, 0, 65535);
             g = (int)Math.Clamp(((long)k.Y * luma + 8192) >> 14, 0, 65535);
             b = (int)Math.Clamp(((long)k.Y * u + 8192) >> 14, 0, 65535);
+        }
+        else if (k.Kind != MatrixKind.YCbCr)
+        {
+            YCgCoToRgb(k.Kind, ySample, cbSample, crSample, k.COffset, k.RgbMax, out int ri, out int gi, out int bi);
+            r = (int)Math.Clamp(((long)k.Y * (ri - k.YOffset) + 8192) >> 14, 0, 65535);
+            g = (int)Math.Clamp(((long)k.Y * (gi - k.YOffset) + 8192) >> 14, 0, 65535);
+            b = (int)Math.Clamp(((long)k.Y * (bi - k.YOffset) + 8192) >> 14, 0, 65535);
         }
         else
         {
@@ -181,13 +267,20 @@ internal static class AvifColor
         {
             r = g = b = Math.Clamp((k.Y * luma + 32768) >> 16, 0, 255);
         }
-        else if (k.Identity)
+        else if (k.Kind == MatrixKind.Identity)
         {
             int u = cbSample - k.COffset;
             int v = crSample - k.COffset;
             r = Math.Clamp((k.Y * v + 32768) >> 16, 0, 255);
             g = Math.Clamp((k.Y * luma + 32768) >> 16, 0, 255);
             b = Math.Clamp((k.Y * u + 32768) >> 16, 0, 255);
+        }
+        else if (k.Kind != MatrixKind.YCbCr)
+        {
+            YCgCoToRgb(k.Kind, ySample, cbSample, crSample, k.COffset, k.RgbMax, out int ri, out int gi, out int bi);
+            r = Math.Clamp((k.Y * (ri - k.YOffset) + 32768) >> 16, 0, 255);
+            g = Math.Clamp((k.Y * (gi - k.YOffset) + 32768) >> 16, 0, 255);
+            b = Math.Clamp((k.Y * (bi - k.YOffset) + 32768) >> 16, 0, 255);
         }
         else
         {
@@ -214,8 +307,8 @@ internal static class AvifColor
 
     /// <summary>
     /// One row of opaque RGBA8 (alpha 255, straight) from Y and nearest-neighbour Cb / Cr: what
-    /// <see cref="PixelToRgba"/> gives pixel by pixel, for every pixel of <paramref name="y"/>. Not for
-    /// <see cref="Coefficients.Identity"/>. <paramref name="cb"/> and <paramref name="cr"/> hold at least
+    /// <see cref="PixelToRgba"/> gives pixel by pixel, for every pixel of <paramref name="y"/>. Only for
+    /// <see cref="Coefficients.RowKernels"/>. <paramref name="cb"/> and <paramref name="cr"/> hold at least
     /// <c>(width + subX) &gt;&gt; subX</c> samples (ignored when <paramref name="monochrome"/>); <paramref name="dst"/>
     /// holds <c>width × 4</c> bytes.
     /// </summary>

@@ -118,8 +118,8 @@ internal sealed class AvifFrameReader : IImageFrameReader
             var (primary, alpha) = _decoder.DecodeFramePictures(_data.Span, index, cancellationToken);
             if (RendersDirectly(primary))
             {
-                var (matrix, fullRange) = _decoder.ColorOf(primary);
-                AvifDecoder.RenderPictureInto(primary, alpha, matrix, fullRange, destination, rowStride, format);
+                var (matrix, fullRange, primaries) = _decoder.ColorOf(primary);
+                AvifDecoder.RenderPictureInto(primary, alpha, matrix, fullRange, primaries, destination, rowStride, format);
                 return true;
             }
             using var raster = RenderToRaster(_decoder.DecodeFramePlanes(_data.Span, index, cancellationToken));
@@ -162,8 +162,8 @@ internal sealed class AvifFrameReader : IImageFrameReader
         bool wide = depth > 8;
         var rgbaFormat = wide ? PixelFormat.Rgba64 : PixelFormat.Rgba32;
         var rgba = new byte[checked((long)w * h * rgbaFormat.BytesPerPixel)];
-        var (matrix, fullRange) = _decoder.ColorOf(primary);
-        AvifDecoder.RenderPictureInto(primary, alpha, matrix, fullRange, rgba, w * rgbaFormat.BytesPerPixel, rgbaFormat);
+        var (matrix, fullRange, primaries) = _decoder.ColorOf(primary);
+        AvifDecoder.RenderPictureInto(primary, alpha, matrix, fullRange, primaries, rgba, w * rgbaFormat.BytesPerPixel, rgbaFormat);
         var sample = wide ? SampleFormat.UInt16 : SampleFormat.UInt8;
         int bitDepth = wide && depth < 16 ? depth : 0;
         if (alpha is not null)
@@ -177,7 +177,12 @@ internal sealed class AvifFrameReader : IImageFrameReader
 
     private RasterImage RenderToRaster(AvifDecodedPlanes planes)
     {
-        var (w, h) = _sequence!.DisplaySize();
+        // A frame coded at another size than the sequence's (AV1 frame resizing, render_size) would need scaling to
+        // the presentation size, which AV1 leaves to the application; it is not done.
+        if (planes.Width != _sequence!.Width || planes.Height != _sequence.Height)
+            throw new InvalidDataException(
+                $"AVIF sequence frame is coded at {planes.Width}x{planes.Height}, not the sequence's {_sequence.Width}x{_sequence.Height}; resized frames are not scaled.");
+        var (w, h) = _sequence.DisplaySize();
         int depth = planes.BitDepth;
         bool hasAlpha = planes.Alpha is not null;
         if (depth <= 8)

@@ -155,4 +155,21 @@ fetch "$BASE/anim-alltools-320x240-8f.avif" \
     "53734075bea4eae7f2d9a5212220d96217ccb197faeacf8b574d16cd86dac310" \
     "$DEST/anim-alltools-320x240-8f.avif"
 
-echo "[avif] all 42 fixtures ready in $DEST"
+# Group E: tiny sequences (a few KB each) for AV1 tools no other fixture reaches.
+fetch "$BASE/anim-cov-resize-176x112-10f.avif" \
+    "6d8d64eda4d1f5e0019fcaf685833730e4171cec8049b37022d538b01f9582cd" \
+    "$DEST/anim-cov-resize-176x112-10f.avif"
+fetch "$BASE/anim-cov-sframe-160x96-12f.avif" \
+    "29bc4860617f8f475aae43408178771471f3d98747e23ff99bc8ef81eb77312e" \
+    "$DEST/anim-cov-sframe-160x96-12f.avif"
+fetch "$BASE/anim-cov-12b-422-160x96-8f.avif" \
+    "8f66b91470f7e6c1fe4ea03cde64fab48817bb2fa7ec988daf25094396be1ddf" \
+    "$DEST/anim-cov-12b-422-160x96-8f.avif"
+fetch "$BASE/anim-cov-superres-192x112-8f.avif" \
+    "53dbdb6f31a98d4380491f8ac3444c82bbad0a3f5ecb439f6a27a81a20ccf310" \
+    "$DEST/anim-cov-superres-192x112-8f.avif"
+fetch "$BASE/anim-cov-intraonly-svt-192x128-12f.avif" \
+    "92813471a9effe1d3404bdce1ef6d9d0d09da2c40ad9f440c8123abf431204d6" \
+    "$DEST/anim-cov-intraonly-svt-192x128-12f.avif"
+
+echo "[avif] all 47 fixtures ready in $DEST"
