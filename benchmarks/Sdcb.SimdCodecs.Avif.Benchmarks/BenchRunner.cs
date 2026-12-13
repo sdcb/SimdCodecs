@@ -224,9 +224,12 @@ internal static class BenchRunner
     /// repetitions alternate A, B so drift hits both alike. With <paramref name="anim"/>, each rep decodes every frame
     /// of an animated fixture through the public frame reader, and every frame must match. Both sides are warmed up
     /// before timing (<see cref="AbWarmupDecodes"/>). With <paramref name="gcStats"/>, each side's gen2 collections per
-    /// rep, median GC pause and median page faults per decode follow the times.
+    /// rep, median GC pause and median page faults per decode follow the times. With <paramref name="outputChanged"/>
+    /// (a change that alters the output on purpose, whose correctness the tests establish) differing outputs are
+    /// timed too, and their rows are marked <c>*</c>.
     /// </summary>
-    internal static int Ab(string[] fixtures, int reps, bool multiCore, bool anim = false, string? stage = null, bool gcStats = false)
+    internal static int Ab(string[] fixtures, int reps, bool multiCore, bool anim = false, string? stage = null, bool gcStats = false,
+        bool outputChanged = false)
     {
         AvifAblation stageFlags = AvifAblation.None;
         if (stage is not null)
@@ -288,7 +291,7 @@ internal static class BenchRunner
                         throw new InvalidDataException($"{fixture}: decode failed.");
                     same = a.AsSpan().SequenceEqual(b);
                 }
-                if (!same)
+                if (!same && !outputChanged)
                 {
                     Console.WriteLine($"{fixture,-44} OUTPUT DIFFERS from the baseline: not timed");
                     failures++;
@@ -345,7 +348,7 @@ internal static class BenchRunner
                 ta.Sort();
                 tb.Sort();
                 double ma = ta[reps / 2], mb = tb[reps / 2];
-                string line = $"{fixture,-44} {ma,9:F1} {mb,9:F1} {mb / ma,7:F3}";
+                string line = $"{(same ? fixture : fixture + " *"),-44} {ma,9:F1} {mb,9:F1} {mb / ma,7:F3}";
                 if (stage is not null)
                 {
                     sa.Sort();
