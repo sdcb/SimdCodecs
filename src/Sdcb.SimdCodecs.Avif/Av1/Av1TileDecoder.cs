@@ -647,6 +647,10 @@ internal sealed class Av1TileDecoder
 
         int subSize = Av1Constants.PartitionSubsize(partition, bSize);
         int splitSize = Av1Constants.PartitionSubsize(Av1Constants.PartitionSplit, bSize);
+        // §5.11.4: get_plane_residual_size(subSize, 1) must not be BLOCK_INVALID. Only a 4:2:2
+        // stream can break it (e.g. PARTITION_VERT_4 of 32x32 gives 8x32, whose chroma would be 4x32).
+        if (_seq.NumPlanes > 1 && GetPlaneResidualSize(subSize, 1) == Av1Constants.BlockInvalid)
+            throw new InvalidDataException("AV1 partition has no valid chroma block size.");
 
         switch (partition)
         {
