@@ -219,6 +219,86 @@ public sealed class JpegIdctEquivalenceTests
     }
 
     /// <summary>
+    /// The quarter-scale reduced IDCT (b = 2) has a <c>Vector128</c> kernel next to the scalar one; on every block
+    /// both must give the same pre-rounding floats bit for bit, write the same 2×2 bytes and nothing outside them.
+    /// </summary>
+    [Fact]
+    public void ReducedQuarter_Vector128MatchesScalar()
+    {
+        const int stride = 37, offset = 11;
+        Random rnd = new(2605);
+        List<short[]> blocks = [];
+        for (int dc = -4200; dc <= 4200; dc += 7)
+        {
+            short[] block = new short[64];
+            block[0] = (short)dc;
+            block[1] = (short)(dc / 3);
+            block[8] = (short)(-dc / 5);
+            block[9] = (short)(dc / 7);
+            blocks.Add(block);
+        }
+
+        foreach (int lastNonZero in (int[])[0, 1, 2, 3, 4, 6, 12, 32, 63])
+        {
+            for (int iter = 0; iter < 300; iter++)
+                blocks.Add(RandomBlock(rnd, lastNonZero, 400));
+        }
+
+        for (int iter = 0; iter < 300; iter++)
+        {
+            short[] block = new short[64];
+            for (int i = 0; i < 64; i++)
+                block[i] = (short)rnd.Next(short.MinValue, short.MaxValue + 1);
+            blocks.Add(block);
+        }
+
+        byte[] scalar = new byte[stride * 2 + offset];
+        byte[] vector = new byte[stride * 2 + offset];
+        float[] fs = new float[4];
+        float[] fv = new float[4];
+        foreach (short[] block in blocks)
+        {
+            Array.Fill(scalar, (byte)0xAB);
+            Array.Fill(vector, (byte)0xAB);
+            JpegIdct.IdctReducedScalar(scalar, offset, stride, block, 2);
+            JpegIdct.IdctReduced2V128(vector, offset, stride, block);
+            JpegIdct.TransformReducedScalar(block, fs, 2);
+            JpegIdct.TransformReduced2V128(block, fv);
+            for (int i = 0; i < 4; i++)
+            {
+                BitConverter.SingleToInt32Bits(fv[i]).ShouldBe(BitConverter.SingleToInt32Bits(fs[i]),
+                    $"Vector128 quarter reduced transform differs at {i}: {fv[i]:R} vs scalar {fs[i]:R}");
+            }
+
+            vector.ShouldBe(scalar, $"block [{string.Join(",", block)}]");
+        }
+
+        for (int i = 0; i < scalar.Length; i++)
+        {
+            bool inside = i >= offset && (i - offset) % stride < 2 && (i - offset) / stride < 2;
+            if (!inside)
+                scalar[i].ShouldBe((byte)0xAB, $"byte {i} is outside the 2x2 window");
+        }
+    }
+
+    /// <summary>
+    /// Exhaustive over all 65,536 16-bit DC values: <see cref="JpegIdct.Idct1x1"/> must match
+    /// <see cref="JpegIdct.IdctReducedScalar"/> with <c>b = 1</c> byte for byte.
+    /// </summary>
+    [Fact]
+    public void ReducedEighth_Idct1x1MatchesScalar_Exhaustive()
+    {
+        short[] block = new short[64];
+        byte[] scalar = new byte[1];
+        for (int dc = short.MinValue; dc <= short.MaxValue; dc++)
+        {
+            block[0] = (short)dc;
+            JpegIdct.IdctReducedScalar(scalar, 0, 1, block, 1);
+            JpegIdct.Idct1x1((short)dc).ShouldBe(scalar[0], $"dc={dc}");
+        }
+    }
+
+    /// <summary>
     /// Accuracy against <c>round(s + 128)</c>, clamped, where s is the T.81 A.3.3 IDCT
     /// evaluated directly in double precision. Single-precision rounding can only flip a
     /// result whose exact value lies within ~1e-4 of a .5 boundary, so on 20 000

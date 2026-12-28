@@ -834,6 +834,13 @@ internal static class JpegIdct
     }
 
     /// <summary>
+    /// 1×1 reduced inverse DCT (1/8 scale): DC mean of the block = <c>X[0,0] / 8</c>, level-shifted and clamped.
+    /// Bit-identical to <see cref="IdctReducedScalar"/> with <c>b = 1</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static byte Idct1x1(short dc) => ToSample(dc * 0.125f);
+
+    /// <summary>
     /// Reduced inverse DCT: transforms the top-left <paramref name="b"/>×<paramref name="b"/>
     /// coefficients of an 8×8 block into a b×b downsampled sample tile
     /// (b ∈ {4, 2, 1}). Adds the +128 level shift and clamps.
@@ -841,20 +848,23 @@ internal static class JpegIdct
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void IdctReduced(byte[] outPlane, int outOffset, int outStride, ReadOnlySpan<short> data, int b)
     {
-        if (b == 4 && Vector128.IsHardwareAccelerated)
+        if (b == 1)
+            outPlane[outOffset] = Idct1x1(data[0]);
+        else if (b == 4 && Vector128.IsHardwareAccelerated)
             IdctReduced4V128(outPlane, outOffset, outStride, data);
+        else if (b == 2 && Vector128.IsHardwareAccelerated)
+            IdctReduced2V128(outPlane, outOffset, outStride, data);
         else
             IdctReducedScalar(outPlane, outOffset, outStride, data, b);
     }
 
-    /// <summary>The reference reduced kernel; <see cref="IdctReduced4V128"/> must reproduce it bit for bit.</summary>
+    /// <summary>The reference reduced kernel; <see cref="IdctReduced4V128"/> and <see cref="IdctReduced2V128"/> must reproduce it bit for bit.</summary>
     internal static void IdctReducedScalar(byte[] outPlane, int outOffset, int outStride, ReadOnlySpan<short> data, int b)
     {
         if (b == 1)
         {
             // 2D DC-only: mean of the block = X[0,0] / 8.
-            var dc = Clamp((int)MathF.Floor(data[0] * 0.125f + 128.5f));
-            outPlane[outOffset] = dc;
+            outPlane[outOffset] = Idct1x1(data[0]);
             return;
         }
 
@@ -992,5 +1002,53 @@ internal static class JpegIdct
             acc += Vector128.Shuffle(t3, p) * r3;
             return acc;
         }
+    }
+
+    /// <summary>
+    /// <see cref="IdctReducedScalar"/> for b = 2 (quarter-scale decode), all four tile samples in one 4-lane vector.
+    /// Every lane executes the scalar sums in the exact same order (<c>(0 + T·X) + T·X</c>, products and sums rounded
+    /// separately), so the output is bit-identical to <see cref="IdctReducedScalar"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    internal static void IdctReduced2V128(byte[] outPlane, int outOffset, int outStride, ReadOnlySpan<short> data)
+    {
+        Vector128<float> s = TransformReduced2(data);
+        Vector128<float> lo = Vector128<float>.Zero;
+        Vector128<float> hi = Vector128.Create(Max);
+        Vector128<float> bias = Vector128.Create(Bias);
+        Vector128<int> ints = V128.ConvertToInt32Native(Vector128.MinNative(Vector128.MaxNative(s + bias, lo), hi));
+        Vector128<ushort> w = Vector128.Narrow(ints, ints).AsUInt16();
+        Vector128<ushort> packed = Vector128.Narrow(w, w).AsUInt16();
+
+        // Bounds check both rows up front so the unchecked writes are proven in range.
+        _ = outPlane[outOffset + outStride + 1];
+        _ = outPlane[outOffset];
+        ref byte dst = ref MemoryMarshal.GetArrayDataReference(outPlane);
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, (nint)outOffset), packed.GetElement(0));
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, (nint)(outOffset + outStride)), packed.GetElement(1));
+    }
+
+    /// <summary>Test hook: <see cref="IdctReduced2V128"/>'s samples before level shift and rounding, row-major.</summary>
+    internal static void TransformReduced2V128(ReadOnlySpan<short> data, Span<float> o) =>
+        TransformReduced2(data).CopyTo(o);
+
+    /// <summary>Both passes of the 2×2 reduced transform: lanes are <c>(s00, s01, s10, s11)</c>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> TransformReduced2(ReadOnlySpan<short> data)
+    {
+        float[] t = Table2;
+        float t0 = t[0], t1 = t[1], t2 = t[2], t3 = t[3];
+        float d00 = data[0], d01 = data[1], d10 = data[8], d11 = data[9];
+
+        // Pass 1: tmp[u, q] = (0 + T[0, q]·X[u, 0]) + T[1, q]·X[u, 1], lanes = (tmp00, tmp01, tmp10, tmp11).
+        Vector128<float> tmp = Vector128<float>.Zero + Vector128.Create(t0, t1, t0, t1) * Vector128.Create(d00, d00, d10, d10);
+        tmp += Vector128.Create(t2, t3, t2, t3) * Vector128.Create(d01, d01, d11, d11);
+
+        // Pass 2: out[p, q] = (0 + T[0, p]·tmp[0, q]) + T[1, p]·tmp[1, q], lanes = (s00, s01, s10, s11).
+        Vector128<float> tmpA = Vector128.Shuffle(tmp, Vector128.Create(0, 1, 0, 1));
+        Vector128<float> tmpB = Vector128.Shuffle(tmp, Vector128.Create(2, 3, 2, 3));
+        Vector128<float> s = Vector128<float>.Zero + Vector128.Create(t0, t0, t1, t1) * tmpA;
+        s += Vector128.Create(t2, t2, t3, t3) * tmpB;
+        return s;
     }
 }
