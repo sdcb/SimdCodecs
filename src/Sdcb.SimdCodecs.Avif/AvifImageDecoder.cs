@@ -16,7 +16,7 @@ namespace Sdcb.SimdCodecs.Avif;
 /// metadata, HDR PQ/HLG signalling, and ISO/IEC 21496-1 <c>tmap</c> gain maps.
 /// </para>
 /// </summary>
-public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDecoder
+public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDecoder, IStreamingImageDecoder
 {
     /// <summary>
     /// This codec's entry for <c>ImageCodecs</c> — its members bound by concrete method group for Mono AOT safety.
@@ -35,7 +35,12 @@ public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDeco
         TryReadPlanarInfo = TryReadPlanarInfo,
         TryDecodePlanes = TryDecodePlanes,
         TryOpenFrames = TryOpenFrames,
+        CreateRowReader = CreateRowReader,
     };
+
+    /// <inheritdoc />
+    public static StreamingRowReader CreateRowReader(StreamInput input, PixelFormat format, DecodeOptions? options = null) =>
+        new AvifRowReader(input, format, options);
 
     /// <summary>The <c>ftyp</c> box with its compatible brands.</summary>
     public static int SignatureLength => 64;
@@ -214,8 +219,18 @@ public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDeco
             // scale boxes the pixels its region's boxes cover (all of them without a region).
             int factor = options?.ScaleDenominator ?? 1;
             PixelRect? region = options?.Region;
-            if (factor > 1 && region is { } scaledRegion)
-                region = BoxDownscaler.GetSourceRect(scaledRegion, size.Width, size.Height, factor);
+            if (factor > 1)
+            {
+                PixelRect srcRect = region is { } scaledRegion
+                    ? BoxDownscaler.GetSourceRect(scaledRegion, size.Width, size.Height, factor)
+                    : new PixelRect(0, 0, size.Width, size.Height);
+                if (TryDecodeScaledGridToRaster(data, container, srcRect, factor, colorEncoding, metadata, options!.Pool,
+                        cancellationToken, out RasterImage? scaledRaster))
+                {
+                    return scaledRaster;
+                }
+                region = srcRect;
+            }
             var raster = DecodeContainerToRaster(data, container, colorEncoding, metadata, cancellationToken, region);
             if (factor == 1)
                 return raster;
@@ -348,6 +363,56 @@ public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDeco
         }
     }
 
+    private static bool TryDecodeScaledGridToRaster(
+        ReadOnlySpan<byte> data,
+        AvifContainer container,
+        PixelRect srcRect,
+        int factor,
+        ColorEncoding colorEncoding,
+        ImageMetadata metadata,
+        System.Buffers.ArrayPool<byte>? pool,
+        CancellationToken cancellationToken,
+        [NotNullWhen(true)] out RasterImage? image)
+    {
+        image = null;
+        if (container.Overlay is not null || container.Primary.Tiles.Count <= 1)
+            return false;
+
+        int outW = (int)(((long)srcRect.Width + factor - 1) / factor);
+        int outH = (int)(((long)srcRect.Height + factor - 1) / factor);
+        int depth = container.BitDepth;
+        bool hasAlpha = container.HasAlpha;
+        bool wide = depth > 8;
+        int channels = hasAlpha ? 4 : 3;
+        PixelFormat format = (wide, hasAlpha) switch
+        {
+            (false, true) => PixelFormat.Rgba32,
+            (false, false) => PixelFormat.Rgb24,
+            (true, true) => PixelFormat.Rgba64,
+            _ => PixelFormat.Rgb48,
+        };
+        AvifDecoder.EnsureFitsOneBuffer(outW, outH, format.BytesPerPixel);
+
+        RasterImage raster = RasterImage.Create(outW, outH, channels, wide ? SampleFormat.UInt16 : SampleFormat.UInt8,
+            pool, colorEncoding, bitDepth: wide && depth < 16 ? depth : 0, metadata: metadata);
+        try
+        {
+            if (!AvifDecoder.TryDecodeGridScaled(data, container, srcRect, factor, format, raster.WritablePixels,
+                    outW * format.BytesPerPixel, cancellationToken))
+            {
+                raster.Dispose();
+                return false;
+            }
+            image = raster;
+            return true;
+        }
+        catch
+        {
+            raster.Dispose();
+            throw;
+        }
+    }
+
     private static RasterImage DecodeContainerToRaster(
         ReadOnlySpan<byte> data,
         AvifContainer container,
@@ -368,7 +433,7 @@ public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDeco
             (true, true) => PixelFormat.Rgba64,
             _ => PixelFormat.Rgb48,
         };
-        var pixels = new byte[checked((long)w * h * format.BytesPerPixel)];
+        byte[] pixels = new byte[AvifDecoder.EnsureFitsOneBuffer(w, h, format.BytesPerPixel)];
         DecodeContainerInto(data, container, pixels, w * format.BytesPerPixel, format, region, cancellationToken);
         return RasterImage.Wrap(w, h, channels, wide ? SampleFormat.UInt16 : SampleFormat.UInt8, pixels, colorEncoding,
             bitDepth: wide && depth < 16 ? depth : 0, metadata: metadata);
@@ -401,12 +466,12 @@ public sealed class AvifImageDecoder : IPlanarImageDecoder, IMultiFrameImageDeco
             return;
         }
         int row = w * source.BytesPerPixel;
-        var rgba = new byte[checked((long)row * h)];
+        byte[] rgba = new byte[AvifDecoder.EnsureFitsOneBuffer(w, h, source.BytesPerPixel)];
         AvifDecoder.DecodeContainerRgba(data, container, output, rgba, row, region, convertTo: null, cancellationToken);
         PixelConverter.Convert(rgba, row, source, destination, rowStride, format, w, h);
     }
 
-    private static bool HasSdrGainMap(AvifContainer container) =>
+    internal static bool HasSdrGainMap(AvifContainer container) =>
         container.GainMapMetadata is { } gm && gm.BaseHdrHeadroom <= gm.AlternateHdrHeadroom;
 
     private static PlanarInfo PlanarInfoOf(ReadOnlySpan<byte> data, AvifContainer container)

@@ -32,6 +32,7 @@ static Sdcb.SimdCodecs.Avif.AvifDecoder.ReadInfo(System.ReadOnlySpan<byte> data)
 Sdcb.SimdCodecs.Avif.AvifImageDecoder
 Sdcb.SimdCodecs.Avif.AvifImageDecoder.AvifImageDecoder() -> void
 static Sdcb.SimdCodecs.Avif.AvifImageDecoder.CanDecode(System.ReadOnlySpan<byte> header) -> bool
+static Sdcb.SimdCodecs.Avif.AvifImageDecoder.CreateRowReader(Sdcb.SimdCodecs.Abstractions.CodecSupport.StreamInput! input, Sdcb.SimdCodecs.Abstractions.PixelFormat format, Sdcb.SimdCodecs.Abstractions.DecodeOptions? options = null) -> Sdcb.SimdCodecs.Abstractions.CodecSupport.StreamingRowReader!
 static Sdcb.SimdCodecs.Avif.AvifImageDecoder.Decode(System.ReadOnlySpan<byte> data, Sdcb.SimdCodecs.Abstractions.DecodeOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> Sdcb.SimdCodecs.Abstractions.IDecodedImage!
 static Sdcb.SimdCodecs.Avif.AvifImageDecoder.Registration.get -> Sdcb.SimdCodecs.Abstractions.ImageDecoderRegistration!
 static Sdcb.SimdCodecs.Avif.AvifImageDecoder.SignatureLength.get -> int
