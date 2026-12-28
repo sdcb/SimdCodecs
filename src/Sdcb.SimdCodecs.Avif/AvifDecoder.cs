@@ -85,11 +85,23 @@ public static partial class AvifDecoder
         return (width, height);
     }
 
+    internal static int EnsureFitsOneBuffer(int width, int height, int bytesPerPixel)
+    {
+        long bytes = (long)width * height * bytesPerPixel;
+        if (bytes > Array.MaxLength)
+        {
+            throw new InvalidDataException(
+                $"The {width}x{height} image needs {bytes} bytes ({bytesPerPixel} Bpp), which exceeds a single .NET array (~2 GB). " +
+                "Decode with DecodeOptions.ScaleDenominator, DecodeOptions.Region, or OpenRowReader.");
+        }
+        return (int)bytes;
+    }
+
     internal static AvifImage DecodeContainer(ReadOnlySpan<byte> data, AvifContainer container)
     {
         EnsureCanvasDimensions(data, container);
         var (width, height) = container.DisplaySize();
-        var pixels = new byte[checked((long)width * height * 4)];
+        byte[] pixels = new byte[EnsureFitsOneBuffer(width, height, 4)];
         int bitDepth = DecodeContainerToRgba8(data, container, pixels, width, height);
         return new AvifImage(width, height, pixels, bitDepth, container.HasAlpha, container.IccProfile);
     }
@@ -116,17 +128,17 @@ public static partial class AvifDecoder
             throw new InvalidDataException("AVIF decoded dimensions do not match canvas.");
     }
 
-    private static byte[] ResolveItemBytes(ReadOnlySpan<byte> data, ItemContainer items, ItemContainer.Item tile)
+    internal static byte[] ResolveItemBytes(ReadOnlySpan<byte> data, ItemContainer items, ItemContainer.Item tile)
     {
         long len = ItemContainer.GetItemLength(tile);
         if (len <= 0 || len > data.Length)
             throw new InvalidDataException("AVIF item payload has invalid size.");
-        var buf = new byte[len];
+        byte[] buf = new byte[len];
         items.Resolve(data, tile, buf);
         return buf;
     }
 
-    private static void RunParallel(Action parallelAction)
+    internal static void RunParallel(Action parallelAction)
     {
         try
         {
@@ -160,6 +172,8 @@ public static partial class AvifDecoder
     {
         if (container.Overlay is not null)
             throw new InvalidDataException("Planar YCbCr output is not defined for an 'iovl' overlay image.");
+        if ((long)container.Primary.CanvasWidth * container.Primary.CanvasHeight > AvifContainer.MaxPixels)
+            throw new InvalidDataException($"The {container.Primary.CanvasWidth}x{container.Primary.CanvasHeight} AVIF canvas exceeds the planar decode pixel limit.");
         var primaryPics = DecodePlanTiles(data, container.Items, container.Primary);
         Av1Picture[]? alphaPics = null;
         try
@@ -402,7 +416,7 @@ public static partial class AvifDecoder
             AvifColor.WidenRow<T>(src.AsSpan(y * srcStride, width), dst.AsSpan(dstOffset + y * dstStride, width));
     }
 
-    private static (int A, int B, int C, int D, int E, int F) ComposeAffine(List<AvifContainer.Transform> transforms, int width, int height)
+    internal static (int A, int B, int C, int D, int E, int F) ComposeAffine(List<AvifContainer.Transform> transforms, int width, int height)
     {
         int a = 1, b = 0, c = 0, d = 0, e = 1, f = 0;
         foreach (var t in transforms)

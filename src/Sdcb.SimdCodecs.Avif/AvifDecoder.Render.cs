@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Sdcb.SimdCodecs.Abstractions;
+using Sdcb.SimdCodecs.Abstractions.CodecSupport;
 using Sdcb.SimdCodecs.Avif.Av1;
 using Sdcb.SimdCodecs.Avif.Isobmff;
 
@@ -47,7 +48,7 @@ public static partial class AvifDecoder
     /// two luma columns), so columns x0 − 3 to x1 + 2; vertically it takes the chroma rows either side, luma rows
     /// y0 − 2 to y1 + 1.
     /// </summary>
-    private const int ChromaMargin = 4;
+    internal const int ChromaMargin = 4;
 
     /// <summary>
     /// Which cells of <paramref name="plan"/> a render of canvas rectangle <paramref name="rect"/> needs, widened by
@@ -96,7 +97,7 @@ public static partial class AvifDecoder
     /// that the grid's cells cover the canvas. Subsampled cells must have even sizes, so that chroma columns and rows
     /// line up across them.
     /// </summary>
-    private static void CheckCell(Av1Picture pic, Av1Picture first, AvifContainer.ImagePlan plan, (int Width, int Height)? tileSize,
+    internal static void CheckCell(Av1Picture pic, Av1Picture first, AvifContainer.ImagePlan plan, (int Width, int Height)? tileSize,
         int canvasW, int canvasH, bool lumaOnly)
     {
         if (pic.Width != first.Width || pic.Height != first.Height || pic.BitDepth != first.BitDepth ||
@@ -120,7 +121,7 @@ public static partial class AvifDecoder
         }
     }
 
-    private static AvifColorSetup SetupOf(AvifContainer container, Av1Picture first, Av1Picture? firstAlpha) => new(
+    internal static AvifColorSetup SetupOf(AvifContainer container, Av1Picture first, Av1Picture? firstAlpha) => new(
         first.BitDepth,
         container.NclxColour is { } nclx ? nclx.MatrixCoefficients : first.MatrixCoefficients,
         container.NclxColour is { } nclx2 ? nclx2.FullRange : first.FullRange,
@@ -408,7 +409,7 @@ public static partial class AvifDecoder
         var (w, h) = container.DisplaySize();
         bool wide = output == AvifRgbOutput.Rgba16;
         int bpp = wide ? 8 : 4;
-        var full = new byte[checked((long)w * h * bpp)];
+        byte[] full = new byte[EnsureFitsOneBuffer(w, h, bpp)];
         if (wide)
             RenderOverlayRgba16(data, container, MemoryMarshal.Cast<byte, ushort>(full.AsSpan()), w, h, cancellationToken);
         else
@@ -496,5 +497,123 @@ public static partial class AvifDecoder
         var renderer = new AvifRenderer<TC, TA>(color, alpha, setup, output);
         PixelFormat? convertTo = format == (output == AvifRgbOutput.Rgba16 ? PixelFormat.Rgba64 : PixelFormat.Rgba32) ? null : format;
         renderer.Render(0, 0, w, h, AvifPlacement.Identity(w, h), destination, rowStride, parallel: true, convertTo);
+    }
+
+    /// <summary>
+    /// Decodes a multi-tile <c>grid</c> whose placement keeps rows directly into a <see cref="BoxDownscaler"/>-scaled
+    /// destination buffer, streaming one tile-row band at a time so gigapixel grids never allocate a full-size raster.
+    /// Returns false when the container cannot use the row-window path (single tile, overlay, rotated/mirrored, or
+    /// undeclared tile size).
+    /// </summary>
+    internal static bool TryDecodeGridScaled(ReadOnlySpan<byte> data, AvifContainer container, PixelRect srcRect,
+        int factor, PixelFormat nativeFormat, Span<byte> destination, int dstStride, CancellationToken cancellationToken)
+    {
+        if (container.Overlay is not null || container.Primary.Tiles.Count <= 1)
+            return false;
+
+        AvifContainer.ImagePlan plan = container.Primary;
+        (int Width, int Height)? tileSize = container.TileSize(data, plan);
+        if (tileSize is null)
+            return false;
+
+        (int Width, int Height)? alphaTileSize = null;
+        if (container.Alpha is { Tiles.Count: > 1 } alphaPlan)
+        {
+            alphaTileSize = container.TileSize(data, alphaPlan);
+            if (alphaTileSize is null)
+                return false;
+        }
+
+        (int displayW, int displayH) = container.DisplaySize();
+        int canvasW = plan.CanvasWidth;
+        int canvasH = plan.CanvasHeight;
+        (int a, int b, int c, int d, int e, int f) = ComposeAffine(container.Transforms, canvasW, canvasH);
+        AvifPlacement basePlacement = new(a, b, c, d, e, f, displayW, displayH);
+        if (!basePlacement.KeepsRows)
+            return false;
+
+        AvifPlacement cutPlacement = basePlacement.Cut(srcRect);
+        (int x0, int y0, int x1, int y1) = cutPlacement.Preimage(canvasW, canvasH);
+        if (x1 - x0 != srcRect.Width || y1 - y0 != srcRect.Height)
+            return false;
+
+        bool wide = container.BitDepth > 8;
+        bool hasAlpha = container.HasAlpha;
+        int channels = hasAlpha ? 4 : 3;
+        AvifRgbOutput rgbOutput = wide ? AvifRgbOutput.Rgba16 : AvifRgbOutput.Rgba8;
+        PixelFormat sourceRgba = wide ? PixelFormat.Rgba64 : PixelFormat.Rgba32;
+        PixelFormat? convertTo = nativeFormat == sourceRgba ? null : nativeFormat;
+
+        BoxDownscaler box = new(srcRect.Width, srcRect.Height, channels, wide ? SampleFormat.UInt16 : SampleFormat.UInt8, factor);
+        int srcRowBytes = box.SourceRowBytes;
+        int maxChunkRows = Math.Max(1, (4 << 20) / srcRowBytes);
+        byte[]? chunk = null;
+
+        using AvifGridRowWindow window = new(container, tileSize.Value, alphaTileSize, x0, x1, rgbOutput);
+        int outRow = 0;
+        for (int y = y0; y < y1;)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int tileBottom = ((y / window.PrimaryTileHeight) + 1) * window.PrimaryTileHeight;
+            int chunkRows = Math.Min(y1 - y, Math.Min(tileBottom - y, maxChunkRows));
+            int batchEnd = y + chunkRows;
+
+            (int minP, int maxP) = window.PrimaryRowRange(y, batchEnd);
+            (int minA, int maxA) = window.AlphaRowRange(y, batchEnd);
+            window.ReleaseBefore(minP, Math.Max(0, minA));
+
+            for (int gy = minP; gy <= maxP; gy++)
+            {
+                if (window.IsPrimaryRowLoaded(gy))
+                    continue;
+                (byte[][] payloads, byte[][] configs) = ResolveGridRow(data, container.Items, plan, gy, window.PrimaryColStart, window.PrimaryColEnd);
+                window.DecodePrimaryRow(gy, payloads, configs);
+            }
+
+            if (container.Alpha is { } alpha)
+            {
+                for (int agy = minA; agy <= maxA; agy++)
+                {
+                    if (window.IsAlphaRowLoaded(agy))
+                        continue;
+                    (byte[][] payloads, byte[][] configs) = ResolveGridRow(data, container.Items, alpha, agy, window.AlphaColStart, window.AlphaColEnd);
+                    window.DecodeAlphaRow(agy, payloads, configs);
+                }
+            }
+
+            int needBytes = chunkRows * srcRowBytes;
+            if (chunk is null || chunk.Length < needBytes)
+                chunk = new byte[needBytes];
+            window.RenderRows(y, batchEnd, chunk.AsSpan(0, needBytes), srcRowBytes, convertTo);
+
+            for (int r = 0; r < chunkRows; r++)
+            {
+                if (box.PushRow(chunk.AsSpan(r * srcRowBytes, srcRowBytes)))
+                {
+                    box.TakeRow(destination.Slice(outRow * dstStride, box.OutputRowBytes));
+                    outRow++;
+                }
+            }
+            y = batchEnd;
+        }
+
+        return true;
+    }
+
+    private static (byte[][] Payloads, byte[][] Configs) ResolveGridRow(ReadOnlySpan<byte> data, ItemContainer items,
+        AvifContainer.ImagePlan plan, int gy, int colStart, int colEnd)
+    {
+        int count = colEnd - colStart + 1;
+        byte[][] payloads = new byte[count][];
+        byte[][] configs = new byte[count][];
+        int rowBase = gy * plan.GridColumns;
+        for (int k = 0; k < count; k++)
+        {
+            int idx = rowBase + colStart + k;
+            payloads[k] = ResolveItemBytes(data, items, plan.Tiles[idx]);
+            AvifContainer.Av1Config cfg = plan.TileConfigs[idx];
+            configs[k] = cfg.ConfigObusLength > 0 ? data.Slice(cfg.ConfigObusOffset, cfg.ConfigObusLength).ToArray() : [];
+        }
+        return (payloads, configs);
     }
 }

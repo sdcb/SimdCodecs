@@ -110,7 +110,12 @@ internal sealed class AvifContainer
 
     internal static AvifContainer Parse(ReadOnlySpan<byte> data, uint targetItemId = 0)
     {
-        var items = ItemContainer.Parse(data);
+        ItemContainer items = ItemContainer.Parse(data);
+        return Parse(data, items, targetItemId);
+    }
+
+    internal static AvifContainer Parse(ReadOnlySpan<byte> data, ItemContainer items, uint targetItemId = 0)
+    {
         uint itemId = targetItemId != 0 ? targetItemId : items.PrimaryItemId;
         if (itemId == 0)
             throw new InvalidDataException("The AVIF file has no primary item ('pitm').");
@@ -435,7 +440,7 @@ internal sealed class AvifContainer
             plan.CanvasHeight = (payload[6] << 8) | payload[7];
         }
 
-        if (plan.CanvasWidth <= 0 || plan.CanvasHeight <= 0 || (long)plan.CanvasWidth * plan.CanvasHeight > MaxPixels)
+        if (plan.CanvasWidth <= 0 || plan.CanvasHeight <= 0 || plan.CanvasWidth > MaxDimension || plan.CanvasHeight > MaxDimension)
             throw new InvalidDataException("The grid dimensions are invalid.");
 
         ItemContainer.Reference? dimg = null;
