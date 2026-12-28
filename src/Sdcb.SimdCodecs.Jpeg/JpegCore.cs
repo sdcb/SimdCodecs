@@ -1033,6 +1033,12 @@ internal ref partial struct JpegCore
     private int DecodeInterleavedRow(int m, scoped Span<short> data, scoped ReadOnlySpan<int> blockComp,
         scoped ReadOnlySpan<int> blockDx, scoped ReadOnlySpan<int> blockDy)
     {
+        if (BlockHook is null && _blockSize < 8)
+        {
+            return _blockSize == 1
+                ? DecodeInterleavedRowDcOnly(m, blockComp, blockDx, blockDy)
+                : DecodeInterleavedRowReduced(m, data, blockComp, blockDx, blockDy);
+        }
         var nb = blockComp.Length;
         if (data.Length < 64 || blockDx.Length < nb || blockDy.Length < nb)
             ThrowBadCode();
@@ -1070,6 +1076,101 @@ internal ref partial struct JpegCore
     }
 
     /// <summary>
+    /// <see cref="DecodeInterleavedRow"/> for 1/8 DCT-domain scale: decodes only DC and fast-skips every AC symbol.
+    /// Kept as its own small <see cref="MethodImplOptions.AggressiveOptimization"/> method so the JIT keeps the bit
+    /// state in registers from the first MCU row without competing with the 1/4 and 1/2 paths for inlining budget.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private int DecodeInterleavedRowDcOnly(int m, scoped ReadOnlySpan<int> blockComp,
+        scoped ReadOnlySpan<int> blockDx, scoped ReadOnlySpan<int> blockDy)
+    {
+        int nb = blockComp.Length;
+        if (blockDx.Length < nb || blockDy.Length < nb)
+            ThrowBadCode();
+        Component[] comps = _comp;
+        ulong buf = _bitBuf;
+        int cnt = _bitCnt;
+        int pos = _pos;
+        bool skipSink = (Ablation & (JpegAblation.SkipIdct | JpegAblation.SkipBlockSink)) != 0;
+        bool lumaOnly = _lumaOnly;
+        int mHalf = m & 1;
+
+        for (int i = 0; i < _imgMcuX; ++i)
+        {
+            for (int b = 0; b < nb; b++)
+            {
+                int n = blockComp[b];
+                Component c = comps[n];
+                short dc = DecodeBlockDcOnly(c, ref buf, ref cnt, ref pos);
+                if (!skipSink && (!lumaOnly || n == 0))
+                {
+                    int off = (mHalf * c.RowsPerMcu + blockDy[b]) * c.W2 + i * c.H + blockDx[b];
+                    c.Ring![off] = JpegIdct.Idct1x1(dc);
+                }
+            }
+
+            if (--_todo > 0)
+                continue;
+            _bitBuf = buf;
+            _bitCnt = cnt;
+            _pos = pos;
+            if (!RestartBoundary())
+                return i;
+            buf = _bitBuf;
+            cnt = _bitCnt;
+            pos = _pos;
+        }
+
+        _bitBuf = buf;
+        _bitCnt = cnt;
+        _pos = pos;
+        return -1;
+    }
+
+    /// <summary><see cref="DecodeInterleavedRow"/> for 1/4 and 1/2 DCT-domain scales.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private int DecodeInterleavedRowReduced(int m, scoped Span<short> data, scoped ReadOnlySpan<int> blockComp,
+        scoped ReadOnlySpan<int> blockDx, scoped ReadOnlySpan<int> blockDy)
+    {
+        int nb = blockComp.Length;
+        if (data.Length < 64 || blockDx.Length < nb || blockDy.Length < nb)
+            ThrowBadCode();
+        Component[] comps = _comp;
+        ulong buf = _bitBuf;
+        int cnt = _bitCnt;
+        int pos = _pos;
+        int maxK = _blockSize == 2 ? 4 : 24;
+        ref short d0 = ref MemoryMarshal.GetReference(data);
+
+        for (int i = 0; i < _imgMcuX; ++i)
+        {
+            for (int b = 0; b < nb; b++)
+            {
+                int n = blockComp[b];
+                Component c = comps[n];
+                DecodeBlockReduced(ref d0, c, maxK, ref buf, ref cnt, ref pos);
+                IdctToRing(n, i * c.H + blockDx[b], m * c.V + blockDy[b], data, maxK, m);
+            }
+
+            if (--_todo > 0)
+                continue;
+            _bitBuf = buf;
+            _bitCnt = cnt;
+            _pos = pos;
+            if (!RestartBoundary())
+                return i;
+            buf = _bitBuf;
+            cnt = _bitCnt;
+            pos = _pos;
+        }
+
+        _bitBuf = buf;
+        _bitCnt = cnt;
+        _pos = pos;
+        return -1;
+    }
+
+    /// <summary>
     /// <see cref="DecodeInterleavedRow"/> for a single-component scan, whose MCU is one
     /// block: block rows <paramref name="by0"/>…<paramref name="by1"/> − 1 of component
     /// <paramref name="n"/>, <paramref name="w"/> blocks each. Returns −1, or by·w + bx
@@ -1077,6 +1178,8 @@ internal ref partial struct JpegCore
     /// </summary>
     private int DecodeSingleRows(int m, int n, int by0, int by1, int w, scoped Span<short> data)
     {
+        if (BlockHook is null && _blockSize < 8)
+            return DecodeSingleRowsScaled(m, n, by0, by1, w, data);
         if (data.Length < 64)
             ThrowBadCode();
         var c = _comp[n];
@@ -1100,6 +1203,71 @@ internal ref partial struct JpegCore
                 buf = _bitBuf;
                 cnt = _bitCnt;
                 pos = _pos;
+            }
+        }
+
+        _bitBuf = buf;
+        _bitCnt = cnt;
+        _pos = pos;
+        return -1;
+    }
+
+    /// <summary><see cref="DecodeSingleRows"/> for DCT-domain scaled decodes (1/8, 1/4, 1/2).</summary>
+    private int DecodeSingleRowsScaled(int m, int n, int by0, int by1, int w, scoped Span<short> data)
+    {
+        if (data.Length < 64)
+            ThrowBadCode();
+        Component c = _comp[n];
+        ulong buf = _bitBuf;
+        int cnt = _bitCnt;
+        int pos = _pos;
+
+        if (_blockSize == 1)
+        {
+            bool skipSink = (Ablation & (JpegAblation.SkipIdct | JpegAblation.SkipBlockSink)) != 0 || (_lumaOnly && n != 0);
+            int mHalf = m & 1;
+            for (int by = by0; by < by1; ++by)
+            {
+                int rowOff = (mHalf * c.RowsPerMcu + (by - m * c.V)) * c.W2;
+                for (int bx = 0; bx < w; ++bx)
+                {
+                    short dc = DecodeBlockDcOnly(c, ref buf, ref cnt, ref pos);
+                    if (!skipSink)
+                        c.Ring![rowOff + bx] = JpegIdct.Idct1x1(dc);
+                    if (--_todo > 0)
+                        continue;
+                    _bitBuf = buf;
+                    _bitCnt = cnt;
+                    _pos = pos;
+                    if (!RestartBoundary())
+                        return by * w + bx;
+                    buf = _bitBuf;
+                    cnt = _bitCnt;
+                    pos = _pos;
+                }
+            }
+        }
+        else
+        {
+            int maxK = _blockSize == 2 ? 4 : 24;
+            ref short d0 = ref MemoryMarshal.GetReference(data);
+            for (int by = by0; by < by1; ++by)
+            {
+                for (int bx = 0; bx < w; ++bx)
+                {
+                    DecodeBlockReduced(ref d0, c, maxK, ref buf, ref cnt, ref pos);
+                    IdctToRing(n, bx, by, data, maxK, m);
+                    if (--_todo > 0)
+                        continue;
+                    _bitBuf = buf;
+                    _bitCnt = cnt;
+                    _pos = pos;
+                    if (!RestartBoundary())
+                        return by * w + bx;
+                    buf = _bitBuf;
+                    cnt = _bitCnt;
+                    pos = _pos;
+                }
             }
         }
 
@@ -1251,6 +1419,267 @@ internal ref partial struct JpegCore
             ThrowBadCode();
         var s = rs & 15;
         return rs | ((s != 0 ? ExtendReceive(s) : 0) << 8);
+    }
+
+    /// <summary>Slow-path AC symbol for scaled fast-skip: consumes the magnitude bits without sign-extending.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int AcSlowSkip()
+    {
+        int rs = HuffDecode(_acSlowTable!);
+        if (rs < 0)
+            ThrowBadCode();
+        int s = rs & 15;
+        if (s != 0)
+        {
+            if (_bitCnt < s)
+                Refill();
+            _bitBuf <<= s;
+            _bitCnt -= s;
+        }
+
+        return rs;
+    }
+
+    /// <summary>
+    /// Decodes only the dequantised DC coefficient of a baseline block and skips every AC symbol
+    /// without zeroing a 64-short buffer, sign-extending, or dequantising.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private short DecodeBlockDcOnly(Component c, ref ulong buf, ref int cnt, ref int pos)
+    {
+        int[] zq = c.ZigQ;
+        if (zq.Length < 64 + 15)
+            ThrowBadCode();
+
+        // --- DC ---
+        if (cnt < 32)
+            Refill(ref buf, ref cnt, ref pos);
+        JpegHuffman dcH = c.DcTable!;
+        int e = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(dcH.Lut), (nint)(buf >> (64 - JpegHuffman.LutBits)));
+        int diff;
+        if ((e & JpegHuffman.LutFull) != 0 && (uint)((e >> 11) & 255) <= 15)
+        {
+            buf <<= e;
+            cnt -= e & 31;
+            diff = e >> JpegHuffman.ValueShift;
+        }
+        else if (e != 0 && (uint)((e >> 11) & 255) <= 15)
+        {
+            int len = (e >> JpegHuffman.CodeLenShift) & 15;
+            buf <<= len;
+            int t = (e >> 11) & 15;
+            diff = Extend((int)(buf >> (64 - t)), t);
+            buf <<= t;
+            cnt -= len + t;
+        }
+        else
+        {
+            _bitBuf = buf;
+            _bitCnt = cnt;
+            _pos = pos;
+            diff = DcSlow(dcH);
+            buf = _bitBuf;
+            cnt = _bitCnt;
+            pos = _pos;
+        }
+
+        long dcLong = (long)c.DcPred + diff;
+        if (dcLong != (int)dcLong)
+            ThrowBadDelta();
+        int dc = (int)dcLong;
+        c.DcPred = dc;
+        long dcProduct = (long)dc * (MemoryMarshal.GetArrayDataReference(zq) & 0xffff);
+        if (dcProduct != (short)dcProduct)
+            ThrowCannotMerge();
+
+        // --- AC: skip all symbols until EOB or k == 64 ---
+        JpegHuffman acH = c.AcTable!;
+        _acSlowTable = acH;
+        ref int lut0 = ref MemoryMarshal.GetArrayDataReference(acH.Lut);
+        SkipAcTail(1, ref lut0, ref buf, ref cnt, ref pos);
+        return (short)dcProduct;
+    }
+
+    /// <summary>
+    /// Decodes a baseline block up to zig-zag index <paramref name="maxK"/> (4 for 1/4 scale, 24 for 1/2 scale),
+    /// then fast-skips the remaining AC symbols without sign-extending or dequantising.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void DecodeBlockReduced(ref short d0, Component c, int maxK, ref ulong buf, ref int cnt, ref int pos)
+    {
+        int[] zq = c.ZigQ;
+        if (zq.Length < 64 + 15)
+            ThrowBadCode();
+
+        // Unchecked accesses below: caller guarantees 64 coefficients at d0 and zq.Length >= 79 was checked above.
+        // IdctReduced(b=2) reads only d0[0, 1, 8, 9]; IdctReduced(b=4) reads only rows 0..3 (d0[0..31]).
+        ref int zq0 = ref MemoryMarshal.GetArrayDataReference(zq);
+        if (maxK == 4)
+        {
+            d0 = 0;
+            Unsafe.Add(ref d0, (nint)1) = 0;
+            Unsafe.Add(ref d0, (nint)8) = 0;
+            Unsafe.Add(ref d0, (nint)9) = 0;
+        }
+        else
+        {
+            Unsafe.InitBlockUnaligned(ref Unsafe.As<short, byte>(ref d0), 0, 32 * sizeof(short));
+        }
+
+        // --- DC ---
+        if (cnt < 32)
+            Refill(ref buf, ref cnt, ref pos);
+        JpegHuffman dcH = c.DcTable!;
+        int e = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(dcH.Lut), (nint)(buf >> (64 - JpegHuffman.LutBits)));
+        int diff;
+        if ((e & JpegHuffman.LutFull) != 0 && (uint)((e >> 11) & 255) <= 15)
+        {
+            buf <<= e;
+            cnt -= e & 31;
+            diff = e >> JpegHuffman.ValueShift;
+        }
+        else if (e != 0 && (uint)((e >> 11) & 255) <= 15)
+        {
+            int len = (e >> JpegHuffman.CodeLenShift) & 15;
+            buf <<= len;
+            int t = (e >> 11) & 15;
+            diff = Extend((int)(buf >> (64 - t)), t);
+            buf <<= t;
+            cnt -= len + t;
+        }
+        else
+        {
+            _bitBuf = buf;
+            _bitCnt = cnt;
+            _pos = pos;
+            diff = DcSlow(dcH);
+            buf = _bitBuf;
+            cnt = _bitCnt;
+            pos = _pos;
+        }
+
+        long dcLong = (long)c.DcPred + diff;
+        if (dcLong != (int)dcLong)
+            ThrowBadDelta();
+        int dc = (int)dcLong;
+        c.DcPred = dc;
+        long dcProduct = (long)dc * (zq0 & 0xffff);
+        if (dcProduct != (short)dcProduct)
+            ThrowCannotMerge();
+        d0 = (short)dcProduct;
+
+        // --- AC ---
+        JpegHuffman acH = c.AcTable!;
+        _acSlowTable = acH;
+        ref int lut0 = ref MemoryMarshal.GetArrayDataReference(acH.Lut);
+        int k = 1;
+        do
+        {
+            if (cnt < 32)
+                Refill(ref buf, ref cnt, ref pos);
+            e = Unsafe.Add(ref lut0, (nint)(buf >> (64 - JpegHuffman.LutBits)));
+            int rs, v;
+            if ((e & JpegHuffman.LutFull) != 0)
+            {
+                buf <<= e;
+                cnt -= e & 31;
+                rs = (e >> 11) & 255;
+                v = e >> JpegHuffman.ValueShift;
+            }
+            else if (e != 0)
+            {
+                int len = (e >> JpegHuffman.CodeLenShift) & 15;
+                buf <<= len;
+                rs = (e >> 11) & 255;
+                int t = rs & 15;
+                v = Extend((int)(buf >> (64 - t)), t);
+                buf <<= t;
+                cnt -= len + t;
+            }
+            else
+            {
+                _bitBuf = buf;
+                _bitCnt = cnt;
+                _pos = pos;
+                int packed = AcSlow();
+                buf = _bitBuf;
+                cnt = _bitCnt;
+                pos = _pos;
+                rs = packed & 255;
+                v = packed >> 8;
+            }
+
+            if ((rs & 15) != 0)
+            {
+                k += rs >> 4;
+                if (k <= maxK)
+                {
+                    int zigQ = Unsafe.Add(ref zq0, (nint)k);
+                    Unsafe.Add(ref d0, (nint)(zigQ >> 16)) = (short)(v * (zigQ & 0xffff));
+                    k++;
+                    continue;
+                }
+
+                k++;
+                if (k < 64)
+                    SkipAcTail(k, ref lut0, ref buf, ref cnt, ref pos);
+                return;
+            }
+
+            if (rs != 0xf0)
+                return; // EOB
+            k += 16;    // ZRL
+        } while (k <= maxK);
+
+        if (k < 64)
+            SkipAcTail(k, ref lut0, ref buf, ref cnt, ref pos);
+    }
+
+    /// <summary>Consumes AC Huffman symbols from zig-zag index <paramref name="k"/> until EOB or 64 without decoding values.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SkipAcTail(int k, ref int lut0, ref ulong buf, ref int cnt, ref int pos)
+    {
+        do
+        {
+            if (cnt < 32)
+                Refill(ref buf, ref cnt, ref pos);
+            int e = Unsafe.Add(ref lut0, (nint)(buf >> (64 - JpegHuffman.LutBits)));
+            int rs;
+            if ((e & JpegHuffman.LutFull) != 0)
+            {
+                buf <<= e;
+                cnt -= e & 31;
+                rs = (e >> 11) & 255;
+            }
+            else if (e != 0)
+            {
+                int len = (e >> JpegHuffman.CodeLenShift) & 15;
+                rs = (e >> 11) & 255;
+                int total = len + (rs & 15);
+                buf <<= total;
+                cnt -= total;
+            }
+            else
+            {
+                _bitBuf = buf;
+                _bitCnt = cnt;
+                _pos = pos;
+                rs = AcSlowSkip();
+                buf = _bitBuf;
+                cnt = _bitCnt;
+                pos = _pos;
+            }
+
+            if ((rs & 15) != 0)
+            {
+                k += (rs >> 4) + 1;
+                continue;
+            }
+
+            if (rs != 0xf0)
+                return; // EOB
+            k += 16;    // ZRL
+        } while (k < 64);
     }
 
     [DoesNotReturn]
@@ -1674,10 +2103,14 @@ internal ref partial struct JpegCore
     /// <summary>
     /// Streaming mode: the frame's first (and only) scan covers every component.
     /// Each MCU row is entropy-decoded and inverse-transformed into the strips,
-    /// then committed, which emits the RGBA rows it completes.
+    /// then committed, which emits the RGBA rows it completes. When the stream
+    /// carries MCU-row-aligned restart markers (<c>DRI</c>) and is large enough,
+    /// <see cref="TryDecodeStreamingScanParallel"/> decodes bands across cores.
     /// </summary>
     private void DecodeStreamingScan()
     {
+        if (TryDecodeStreamingScanParallel())
+            return;
         Span<short> data = stackalloc short[64];
         Span<int> blockComp = stackalloc int[MaxBlocksPerMcu];
         Span<int> blockDx = stackalloc int[MaxBlocksPerMcu];

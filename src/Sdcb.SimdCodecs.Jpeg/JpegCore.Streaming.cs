@@ -145,6 +145,11 @@ internal ref partial struct JpegCore
                 }
                 else
                 {
+                    if (TryStreamParallelBatch(_emitLimit, isFinal, out bool needMoreForBatch))
+                        continue;
+                    if (needMoreForBatch)
+                        return OperationStatus.NeedMoreData;
+
                     // Wait for half as much again as the last row took (and what an undone attempt asked for), so a row is
                     // rarely started only to be undone at the end of the input: rows of a photo vary, but not by that much.
                     if (!isFinal && _data.Length - _pos < Math.Max(_sMinInput, _sRowBytes + _sRowBytes / 2))
