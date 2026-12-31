@@ -417,7 +417,7 @@ internal static class Av1Transform
     internal const int KindIdtx = 2;
     internal const int KindWht = 3;
 
-    private static int GetRowTransformKind(int txType, bool lossless)
+    internal static int GetRowTransformKind(int txType, bool lossless)
     {
         if (lossless) return KindWht;
         return txType switch
@@ -429,7 +429,7 @@ internal static class Av1Transform
         };
     }
 
-    private static int GetColTransformKind(int txType, bool lossless)
+    internal static int GetColTransformKind(int txType, bool lossless)
     {
         if (lossless) return KindWht;
         return txType switch

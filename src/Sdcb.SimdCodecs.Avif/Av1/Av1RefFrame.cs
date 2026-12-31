@@ -307,7 +307,7 @@ internal sealed class Av1DecoderSession
         return pic;
     }
 
-    private void UpdateReferenceFrames(
+    internal void UpdateReferenceFrames(
         Av1SequenceHeader seq,
         Av1FrameHeader fh,
         Av1Picture pic,

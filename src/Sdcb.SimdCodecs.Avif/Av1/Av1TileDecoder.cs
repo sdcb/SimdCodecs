@@ -9,7 +9,7 @@ namespace Sdcb.SimdCodecs.Avif.Av1;
 /// AV1 intra tile decoder (§5.11, §8.3.2): superblock partitioning, intra mode/CFL/palette/filter-intra syntax,
 /// transform block coefficient decoding, dequantization, inverse transform, and CDEF/LR unit headers.
 /// </summary>
-internal sealed class Av1TileDecoder
+internal sealed partial class Av1TileDecoder
 {
     private static readonly byte[] CoeffBaseCtxOffset = BuildCoeffBaseCtxOffset();
 
