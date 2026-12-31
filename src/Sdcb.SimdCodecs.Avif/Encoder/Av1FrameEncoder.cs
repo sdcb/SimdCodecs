@@ -16,6 +16,7 @@ internal sealed record Av1EncoderSettings
     internal int ExtraTileRows { get; init; }
     internal bool? ScreenContent { get; init; }
     internal double LambdaScale { get; init; } = 1;
+    internal Av1Search? Search { get; init; }
 }
 
 /// <summary>
@@ -108,7 +109,7 @@ internal sealed class Av1FrameEncoder
         var fh = ParseHeader(Av1HeaderWriter.Frame(_config, frame));
         var recon = new Av1Picture(Sequence, fh, pooled: false);
         var state = new Av1FrameState(Sequence, fh);
-        var search = Av1Search.ForEffort(_settings.Effort);
+        var search = _settings.Search ?? Av1Search.ForEffort(_settings.Effort);
         double step = Av1Transform.GetAcQuant(fh, Sequence.BitDepth, 0, 0, fh.BaseQIdx) / 8.0;
         double lambda = Lambda(step, key) * _settings.LambdaScale;
 

@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Security.Cryptography;
 using Sdcb.SimdCodecs.Abstractions;
+using Sdcb.SimdCodecs.Avif;
 using Sdcb.SimdCodecs.Bmp;
 using Sdcb.SimdCodecs.Gif;
 using Sdcb.SimdCodecs.Heif;
@@ -79,8 +80,8 @@ internal static class FacadeSmoke
         var oriented = Oriented(rgb, w, h);
 
         var encoded = new List<string>();
-        foreach (var format in new[] { ImageFormat.Png, ImageFormat.Jpeg, ImageFormat.Tiff, ImageFormat.Webp, ImageFormat.Gif,
-                     ImageFormat.Bmp, ImageFormat.Ico, ImageFormat.Qoi, ImageFormat.Pnm })
+        foreach (var format in new[] { ImageFormat.Png, ImageFormat.Jpeg, ImageFormat.Tiff, ImageFormat.Webp, ImageFormat.Avif,
+                     ImageFormat.Gif, ImageFormat.Bmp, ImageFormat.Ico, ImageFormat.Qoi, ImageFormat.Pnm })
         {
             Check(ImageCodecs.IsEncodable(format), "v2", $"IsEncodable {format}");
             var file = ImageCodecs.Encode(rgb, w, h, PixelFormat.Bgr24, format);
@@ -111,6 +112,23 @@ internal static class FacadeSmoke
         using (apngFrames)
             Check(apngFrames.FrameCount == 3 && apngFrames.LoopCount == 3, "v2", "APNG frames");
         encoded.Add($"apng-session={Hash(apng.WrittenSpan.ToArray())}");
+
+        // The same to the AVIF encoder: a key frame and inter frames.
+        var avis = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var animation = ImageCodecs.CreateEncoder(ImageFormat.Avif, avis, new AvifEncodeOptions { LoopCount = 2 }))
+        {
+            for (var f = 0; f < 3; f++)
+            {
+                var copy = (byte[])rgb.Clone();
+                copy[f * 3] ^= 0x40;
+                animation.AddFrame(w, h, PixelFormat.Rgb24, duration: TimeSpan.FromMilliseconds(40 + f)).WriteRows(copy, h, 0);
+            }
+            animation.Commit();
+        }
+        Check(ImageCodecs.TryOpenFrames(avis.WrittenMemory, out var avisFrames), "v2", "TryOpenFrames (AVIF session)");
+        using (avisFrames)
+            Check(avisFrames.FrameCount == 3 && avisFrames.LoopCount == 2, "v2", "AVIF frames");
+        encoded.Add($"avis-session={Hash(avis.WrittenSpan.ToArray())}");
         Console.WriteLine($"facade v2 closest={cw}x{ch}/{scale} scaled={scaled.Width}x{scaled.Height} region={region.Width}x{region.Height}" +
             $"	{Hash(Pixels(scaled))} {Hash(Pixels(region))} {Hash(wide)} {Hash(pre)} {Hash(Pixels(frame))} {Hash(crop)}");
         Console.WriteLine($"facade v2-encode	{string.Join(' ', encoded)}");

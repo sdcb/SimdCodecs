@@ -26,6 +26,9 @@ internal abstract class Av1EncoderPixels
     internal abstract void Restore(int plane, int x, int y, int w, int h, ushort[] src, int offset);
 
     internal abstract int Source(int plane, int x, int y);
+
+    /// <summary>The sum and the sum of squares of an 8x8 block of the source's luma.</summary>
+    internal abstract (int Sum, long Squares) SourceMoments(int x, int y);
     internal abstract int Recon(int plane, int x, int y);
 
     /// <summary>
@@ -78,11 +81,7 @@ internal abstract class Av1EncoderPixels
         float* u = stackalloc float[64];
         for (int c = 0; c < 8; c += L.Count)
             Butterfly8<L, V>(p + c, stride, t + c);
-        for (int y = 0; y < 8; y++)
-        {
-            for (int x = 0; x < 8; x++)
-                u[x * 8 + y] = t[y * 8 + x];
-        }
+        Av1ForwardTransform.Transpose(t, u, 8, 8);
         double sum = 0;
         for (int c = 0; c < 8; c += L.Count)
         {
@@ -146,6 +145,35 @@ internal sealed class Av1EncoderPixels<T>(Av1Picture source, Av1Picture recon) :
     }
 
     internal override int Source(int plane, int x, int y) => Px.Get(_src[plane][y * _stride[plane] + x]);
+
+    internal override (int Sum, long Squares) SourceMoments(int x, int y)
+    {
+        int at = Offset(0, x, y, 8, 8), stride = _stride[0];
+        T[] s = _src[0];
+        int sum = 0;
+        long squares = 0;
+        for (int i = 0; i < 8; i++, at += stride)
+        {
+            if (Av1ForwardTransform.MaxLanes >= 4)
+            {
+                // In range: Offset checked the block.
+                Vector128<short> v = Px.Load8U16(ref s[at]).AsInt16();
+                var (lo, hi) = Vector128.Widen(v);
+                sum += Vector128.Sum(lo + hi);
+                squares += Vector128.Sum(lo * lo + hi * hi);
+            }
+            else
+            {
+                for (int j = 0; j < 8; j++)
+                {
+                    int v = Px.Get(s[at + j]);
+                    sum += v;
+                    squares += v * v;
+                }
+            }
+        }
+        return (sum, squares);
+    }
 
     internal override int Recon(int plane, int x, int y) => Px.Get(_rec[plane][y * _stride[plane] + x]);
 

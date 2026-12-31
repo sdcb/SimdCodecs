@@ -383,7 +383,7 @@ public sealed class FacadeStreamingTests : IDisposable
     {
         Should.Throw<ArgumentNullException>(() => ImageCodecs.CreateEncoder(ImageFormat.Png, (Stream)null!));
         Should.Throw<ArgumentException>(() => ImageCodecs.CreateEncoder(ImageFormat.Png, new MemoryStream([], writable: false)));
-        Should.Throw<NotSupportedException>(() => ImageCodecs.CreateEncoder(ImageFormat.Avif, new MemoryStream()));
+        Should.Throw<NotSupportedException>(() => ImageCodecs.CreateEncoder(ImageFormat.Heif, new MemoryStream()));
         var stream = new WriteLog(asyncOnly: false);
         Should.Throw<ArgumentException>(() => ImageCodecs.CreateEncoder(ImageFormat.Png, stream, new Sdcb.SimdCodecs.Jpeg.JpegEncodeOptions(), leaveOpen: true));
         stream.WasDisposed.ShouldBeFalse();

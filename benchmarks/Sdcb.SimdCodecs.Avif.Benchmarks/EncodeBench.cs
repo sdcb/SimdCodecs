@@ -24,7 +24,7 @@ internal static class EncodeBench
 
     private sealed record Contestant(string Name, int[] Qualities, Func<Image, int, byte[]> Encode);
 
-    internal sealed record Request(string? Images, double Megapixels, int[] Efforts, int[] Speeds, AvifSubsampling Subsampling, int BitDepth, double LambdaScale, bool Webp);
+    internal sealed record Request(string? Images, double Megapixels, int[] Efforts, int[] Speeds, AvifSubsampling Subsampling, int BitDepth, double LambdaScale, bool Webp, string[] Tunings);
 
     private static string MastersDirectory =>
         Environment.GetEnvironmentVariable("AVIF_ENCODE_CORPUS")
@@ -62,7 +62,7 @@ internal static class EncodeBench
         return images;
     }
 
-    /// <summary>A drawn page: flat panels, one-pixel rules and glyph-like marks in few colours.</summary>
+    /// <summary>A drawn page: flat panels, soft-edged glyph-like marks, and a shaded chart, so that no encoder reproduces it exactly at the qualities swept.</summary>
     private static Image Screen(AvifSubsampling subsampling, int bitDepth)
     {
         const int w = 960, h = 640;
@@ -90,6 +90,20 @@ internal static class EncodeBench
         }
         for (int item = 0; item < 14; item++)
             Fill(16, 60 + item * 40, 60 + random.Next(120), 9, 0x57606A);
+        for (int y = 380; y < 620; y++)
+        {
+            for (int x = 560; x < 940; x++)
+            {
+                double v = 0.5 + 0.4 * Math.Sin((x - 560) * 0.02) * Math.Cos((y - 380) * 0.03);
+                int at = (y * w + x) * 3;
+                (rgb[at], rgb[at + 1], rgb[at + 2]) = ((byte)(60 + 150 * v), (byte)(90 + 100 * v), (byte)(230 - 120 * v));
+            }
+        }
+        // Soften the marks' edges, as antialiased text has.
+        var soft = (byte[])rgb.Clone();
+        for (int i = w * 3 + 3; i < rgb.Length - w * 3 - 3; i++)
+            soft[i] = (byte)((rgb[i] * 4 + rgb[i - 3] + rgb[i + 3] + rgb[i - w * 3] + rgb[i + w * 3] + 4) >> 3);
+        rgb = soft;
         return Planes("screen", rgb, w, h, subsampling, bitDepth);
     }
 
@@ -254,6 +268,21 @@ internal static class EncodeBench
         foreach (int effort in request.Efforts)
             contestants.Add(new($"ours effort {effort}", [30, 48, 62, 74, 84, 93], (i, q) => Ours(i, new() { Quality = q, Effort = effort, MaxDegreeOfParallelism = 1, LambdaScale = request.LambdaScale })));
 
+        foreach (string tuning in request.Tunings)
+        {
+            // "4:KeepBelow=2,SplitAbove=80": an effort's search with some of its properties replaced.
+            string[] parts = tuning.Split(':');
+            int effort = int.Parse(parts[0], CultureInfo.InvariantCulture);
+            var search = Av1Search.ForEffort(effort);
+            foreach (string assignment in parts[1].Split(','))
+            {
+                string[] pair = assignment.Split('=');
+                var property = typeof(Av1Search).GetProperty(pair[0], System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                property.SetValue(search, Convert.ChangeType(pair[1], property.PropertyType, CultureInfo.InvariantCulture));
+            }
+            contestants.Add(new($"ours {tuning}", [30, 48, 62, 74, 84, 93], (i, q) => Ours(i, new() { Quality = q, Effort = effort, MaxDegreeOfParallelism = 1, LambdaScale = request.LambdaScale, Search = search })));
+        }
+
         var sb = new StringBuilder();
         sb.AppendLine(CultureInfo.InvariantCulture, $"{images.Count} images of about {request.Megapixels} MP, {request.Subsampling} {request.BitDepth}-bit; BD-rate against {contestants[0].Name}, CPU time at one thread.");
         sb.AppendLine();
@@ -280,7 +309,9 @@ internal static class EncodeBench
             }
             double[] psnr = [.. Enumerable.Range(0, images.Count).Select(i => BdRate(curves[0, i], curves[c, i], p => p.Psnr))];
             double[] ssim = [.. Enumerable.Range(0, images.Count).Select(i => BdRate(curves[0, i], curves[c, i], p => p.Ssim))];
-            string row = string.Create(CultureInfo.InvariantCulture, $"| {contestant.Name} | {psnr.Average():+0.0%;-0.0%} | {ssim.Average():+0.0%;-0.0%} | {cpu / contestant.Qualities.Length / megapixels:0} | {string.Join(" | ", psnr.Select(p => p.ToString("+0.0%;-0.0%", CultureInfo.InvariantCulture)))} |");
+            // The drawn screen is reported in its own column and left out of the photographs' mean.
+            double Mean(double[] rates) => rates.Where((_, i) => images.Count == 1 || images[i].Name != "screen").Average();
+            string row = string.Create(CultureInfo.InvariantCulture, $"| {contestant.Name} | {Mean(psnr):+0.0%;-0.0%} | {Mean(ssim):+0.0%;-0.0%} | {cpu / contestant.Qualities.Length / megapixels:0} | {string.Join(" | ", psnr.Select(p => p.ToString("+0.0%;-0.0%", CultureInfo.InvariantCulture)))} |");
             sb.AppendLine(row);
             Console.Error.WriteLine(row);
         }

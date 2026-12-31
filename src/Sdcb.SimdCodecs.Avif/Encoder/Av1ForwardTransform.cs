@@ -246,7 +246,7 @@ internal static unsafe class Av1ForwardTransform
 
     /// <summary>dst[x * h + y] = src[y * w + x].</summary>
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static void Transpose(float* src, float* dst, int w, int h)
+    internal static void Transpose(float* src, float* dst, int w, int h)
     {
         if (MaxLanes == 8 && w >= 8 && h >= 8)
         {
@@ -319,6 +319,50 @@ internal static unsafe class Av1ForwardTransform
         {
             return MaxLanes >= 4 ? QuantizeVector(c, l, n, dcInverse, acInverse, round) : QuantizeScalar(c, l, n, dcInverse, acInverse, round);
         }
+    }
+
+    /// <summary>
+    /// How much a block's coefficients would cost, for ranking transform types: the sum of the magnitudes that survive
+    /// quantization, those above <paramref name="threshold"/>, in whole units so that the order of the sum does not matter.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    internal static long Magnitude(float[] coef, int n, float threshold)
+    {
+        if (coef.Length < n || (n & 3) != 0)
+            throw new ArgumentException("The coefficient buffer is too small.", nameof(coef));
+        long sum = 0;
+        int i = 0;
+        fixed (float* c = coef)
+        {
+            if (MaxLanes == 8 && (n & 7) == 0)
+            {
+                var acc = Vector256<int>.Zero;
+                var t = Vector256.Create(threshold);
+                for (; i < n; i += 8)
+                {
+                    Vector256<float> v = Vector256.Abs(Vector256.Load(c + i));
+                    acc += Vector256.ConvertToInt32Native(v & Vector256.GreaterThan(v, t));
+                }
+                return Vector256.Sum(Vector256.WidenLower(acc) + Vector256.WidenUpper(acc));
+            }
+            if (MaxLanes >= 4)
+            {
+                var acc = Vector128<int>.Zero;
+                var t = Vector128.Create(threshold);
+                for (; i < n; i += 4)
+                {
+                    Vector128<float> v = Vector128.Abs(Vector128.Load(c + i));
+                    acc += Vector128.ConvertToInt32Native(v & Vector128.GreaterThan(v, t));
+                }
+                return Vector128.Sum(Vector128.WidenLower(acc) + Vector128.WidenUpper(acc));
+            }
+            for (; i < n; i++)
+            {
+                float v = MathF.Abs(c[i]);
+                if (v > threshold) sum += (int)v;
+            }
+        }
+        return sum;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]

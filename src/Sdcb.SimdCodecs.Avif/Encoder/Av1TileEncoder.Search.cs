@@ -1,4 +1,6 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Sdcb.SimdCodecs.Avif.Av1;
 
@@ -21,6 +23,11 @@ internal sealed partial class Av1TileDecoder
         // how far the level goes past 3 (0 .. 12), every escape symbol included.
         private readonly int[] _baseCost = new int[5 * 2 * 42 * 4];
         private readonly int[] _brCost = new int[4 * 2 * 21 * 13];
+        // coeff_base_eob by context and level (1 .. 3); eob_pt by size class, plane type, transform class and value; and
+        // eob_extra by context and bit, with the raw bits that follow it.
+        private readonly int[] _baseEobCost = new int[5 * 2 * 4 * 3];
+        private readonly int[] _eobPtCost = new int[7 * 2 * 2 * 12];
+        private readonly int[] _eobExtraCost = new int[5 * 2 * 9 * 2];
 
         private void BuildCosts()
         {
@@ -42,6 +49,22 @@ internal sealed partial class Av1TileDecoder
                 }
                 _brCost[ctx * 13 + 12] = sum;
             }
+            for (int ctx = 0; ctx < _baseEobCost.Length / 3; ctx++)
+            {
+                for (int l = 0; l < 3; l++)
+                    _baseEobCost[ctx * 3 + l] = Cost(_d._cdf.CoeffBaseEob.AsSpan(ctx * 4, 4), l);
+            }
+            for (int size = 0; size < 7; size++)
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    var cdf = EobCdf(size, i >> 1, i & 1);
+                    for (int v = 0; v < cdf.Length - 1; v++)
+                        _eobPtCost[(size * 4 + i) * 12 + v] = Cost(cdf, v);
+                }
+            }
+            for (int i = 0; i < _eobExtraCost.Length; i++)
+                _eobExtraCost[i] = Cost(_d._cdf.EobExtra.AsSpan((i >> 1) * 3, 3), i & 1) + (i >> 1) % 9 * BitCost;
         }
 
         /// <summary>The bits of a level past coeff_base: coeff_br, and the Golomb code from 15.</summary>
@@ -52,16 +75,6 @@ internal sealed partial class Av1TileDecoder
             if (level > 14)
                 cost += (2 * Av1Constants.FloorLog2(level - 14) + 1) * BitCost;
             return cost;
-        }
-
-        private int EobCost(int eob, int txSz, int txSzCtx, int ptype, int ctx)
-        {
-            int eobPt = eob < 2 ? 1 : Av1Constants.FloorLog2(eob - 1) + 2;
-            int cost = Cost(EobCdf(EobMultiSize(txSz), ptype, ctx), eobPt - 1);
-            int shift = eobPt - 3;
-            if (shift < 0) return cost;
-            int extra = eob - (1 << (eobPt - 2)) - 1;
-            return cost + Cost(_d._cdf.EobExtra.AsSpan(((txSzCtx * 2 + ptype) * 9 + shift) * 3, 3), extra >> shift) + shift * BitCost;
         }
 
         // ----- Transform, quantization and the levels' rate-distortion choice -----
@@ -102,6 +115,11 @@ internal sealed partial class Av1TileDecoder
         private double QuantizeResidual(int plane, int startX, int startY, int txSz, int txType, double energy, out int eob)
         {
             Av1ForwardTransform.Forward(_residual, _coef, txSz, txType);
+            return QuantizeCoefficients(plane, startX, startY, txSz, txType, energy, out eob);
+        }
+
+        private double QuantizeCoefficients(int plane, int startX, int startY, int txSz, int txType, double energy, out int eob)
+        {
             float denominator = 8 / Av1ForwardTransform.CoefficientScale(txSz);
             float dc = DcStep(plane) / denominator, ac = AcStep(plane) / denominator;
             int n = Math.Min(Av1Constants.TxWidth[txSz], 32) * Math.Min(Av1Constants.TxHeight[txSz], 32);
@@ -127,7 +145,6 @@ internal sealed partial class Av1TileDecoder
         /// all. Without <see cref="Av1Search.Rdoq"/> it only adds up the cost. <paramref name="energy"/> is the squared
         /// error of coding nothing.
         /// </summary>
-        [SkipLocalsInit]
         private double ChooseLevels(int plane, int x4, int y4, int txSz, int txType, float dcStep, float acStep, double energy, out int eob)
         {
             var d = _d;
@@ -136,121 +153,160 @@ internal sealed partial class Av1TileDecoder
             int w4 = Av1Constants.TxWidth[txSz] >> 2, h4 = Av1Constants.TxHeight[txSz] >> 2;
             int txClass = Av1Constants.GetTxClass(txType);
             uint[] info = GetCoeffInfo(txSz, txClass, GetScan(txSz, txType));
-            int[] level = _level;
-            float[] coef = _coef;
             int last = info.Length - 1;
-            while (last >= 0 && level[info[last] & 1023] == 0)
+            while (last >= 0 && _level[info[last] & 1023] == 0)
                 last--;
 
             var skipCdf = d._cdf.TxbSkip.AsSpan((txSzCtx * 13 + d.GetAllZeroCtx(plane, txSz, x4, y4, w4, h4)) * 3, 3);
             double zero = energy + _lambdaUnit * Cost(skipCdf, 1);
+            eob = 0;
             if (last < 0)
-            {
-                eob = 0;
                 return zero;
-            }
 
-            bool lossless = _lossless, rdoq = _search.Rdoq && !lossless;
-            int adj = Av1Constants.AdjustedTxSize[txSz];
-            int bwl = Av1Constants.TxWidthLog2[adj], adjH = Av1Constants.TxHeight[adj], count = adjH << bwl;
-            int stride = (1 << bwl) + 4;
-            byte[] lv = _lv;
-            Array.Clear(lv, 0, (adjH + 4) * stride);
-            NeighbourOffsets(txClass, stride, out int n1, out int n2, out int n3, out int n4);
-            int cbBase = (txSzCtx * 2 + ptype) * 42, brBase = (Math.Min(txSzCtx, 3) * 2 + ptype) * 21;
-            int eobCtx = txClass == Av1Constants.TxClass2D ? 0 : 1;
-
+            bool rdoq = _search.Rdoq && !_lossless;
             // Work in the coefficients' scale: one 1/512 bit is worth lambda / 512 times the scale squared.
-            float scale = lossless ? 1 : Av1ForwardTransform.CoefficientScale(txSz);
-            float unit = (float)(_lambdaUnit * scale * scale);
+            float scale = _lossless ? 1 : Av1ForwardTransform.CoefficientScale(txSz);
             var dcSign = d._cdf.DcSign.AsSpan((ptype * 3 + d.GetDcSignCtx(plane, x4, y4, w4, h4)) * 3, 3);
-            var eobBase = d._cdf.CoeffBaseEob.AsSpan((txSzCtx * 2 + ptype) * 16, 16);
-
-            double tail = double.PositiveInfinity; // cost of the coefficients from c up, less the error of dropping them
-            int end = 0;
-            for (int c = last; c >= 0; c--)
-            {
-                uint e = info[c];
-                int pos = (int)(e & 1023), at = (int)(e >> 10) & 2047;
-                int l = Math.Abs(level[pos]);
-                float a = MathF.Abs(coef[pos]), step = pos == 0 ? dcStep : acStep;
-                int sign = l == 0 ? 0 : pos == 0 ? Cost(dcSign, coef[pos] < 0 ? 1 : 0) : BitCost;
-
-                double keep = double.PositiveInfinity;
-                int keepLevel = 0;
-                if (end > 0)
-                {
-                    int sum3 = lv[at + 1] + lv[at + n1] + lv[at + n2];
-                    int ctx = cbBase + ((e & 1u << 31) != 0 ? 0 : MagCtxTable[(sum3 + lv[at + n3] + lv[at + n4]) & 15] + (int)((e >> 21) & 63));
-                    int brCtx = brBase + BrMagTable[(sum3 >> 4) & 63] + (int)((e >> 27) & 15);
-                    for (int v = l, stop = rdoq ? Math.Max(0, l - 1) : l; v >= stop; v--)
-                    {
-                        int bits = _baseCost[ctx * 4 + Math.Min(v, 3)] + (v == 0 ? 0 : sign) + (v > 2 ? HighCost(brCtx, v) : 0);
-                        float error = a - v * step;
-                        float cost = (lossless ? 0 : error * error - a * a) + unit * bits;
-                        if (cost < keep)
-                        {
-                            keep = cost;
-                            keepLevel = v;
-                        }
-                    }
-                    keep += tail;
-                }
-
-                double start = double.PositiveInfinity;
-                int startLevel = 0;
-                if (l > 0 && (end == 0 || rdoq))
-                {
-                    int bits0 = EobCost(c + 1, txSz, txSzCtx, ptype, eobCtx) + sign;
-                    var cdf = eobBase.Slice(EobBaseContext(c, count) * 4, 4);
-                    int brCtx = brBase + (int)((e >> 27) & 15);
-                    for (int v = l, stop = rdoq ? Math.Max(1, l - 1) : l; v >= stop; v--)
-                    {
-                        int bits = bits0 + Cost(cdf, Math.Min(v, 3) - 1) + (v > 2 ? HighCost(brCtx, v) : 0);
-                        float error = a - v * step;
-                        float cost = (lossless ? 0 : error * error - a * a) + unit * bits;
-                        if (cost < start)
-                        {
-                            start = cost;
-                            startLevel = v;
-                        }
-                    }
-                }
-
-                int chosen;
-                if (start < keep)
-                {
-                    for (int i = c + 1; i < end; i++)
-                    {
-                        uint f = info[i];
-                        level[f & 1023] = 0;
-                        lv[(f >> 10) & 2047] = 0;
-                    }
-                    end = c + 1;
-                    tail = start;
-                    chosen = startLevel;
-                }
-                else
-                {
-                    tail = keep;
-                    chosen = keepLevel;
-                }
-                level[pos] = coef[pos] < 0 ? -chosen : chosen;
-                lv[at] = LevelByteTable[Math.Min(chosen, 15)];
-            }
+            double tail = WalkLevels(info, last, txSz, txClass, txSzCtx, ptype, dcStep, acStep, (float)(_lambdaUnit * scale * scale),
+                Cost(dcSign, _coef[0] < 0 ? 1 : 0), rdoq, out int end);
 
             int side = Cost(skipCdf, 0);
             if (plane == 0 && TxTypeCdf(txSz, txType, out int symbol) is { IsEmpty: false } typeCdf)
                 side += Cost(typeCdf, symbol);
-            double cost2 = energy + tail / (scale * scale) + _lambdaUnit * side;
-            if (rdoq && zero <= cost2)
+            double cost = energy + tail / (scale * scale) + _lambdaUnit * side;
+            if (rdoq && zero <= cost)
             {
-                Array.Clear(level, 0, count);
-                eob = 0;
+                Array.Clear(_level, 0, info.Length);
                 return zero;
             }
             eob = end;
-            return cost2;
+            return cost;
+        }
+
+        /// <summary>
+        /// The coefficient loop of <see cref="ChooseLevels"/>: returns the levels' cost less the error of dropping them all, in
+        /// the coefficients' scale, and the end of the block.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+        private double WalkLevels(uint[] info, int last, int txSz, int txClass, int txSzCtx, int ptype, float dcStep, float acStep,
+            float unit, int dcSignCost, bool rdoq, out int end)
+        {
+            int adj = Av1Constants.AdjustedTxSize[txSz];
+            int bwl = Av1Constants.TxWidthLog2[adj], adjH = Av1Constants.TxHeight[adj], count = adjH << bwl;
+            int stride = (1 << bwl) + 4;
+            NeighbourOffsets(txClass, stride, out int n1, out int n2, out int n3, out int n4);
+            int cbBase = (txSzCtx * 2 + ptype) * 42 * 4, brBase = (Math.Min(txSzCtx, 3) * 2 + ptype) * 21;
+            int eobPtBase = ((EobMultiSize(txSz) * 2 + ptype) * 2 + (txClass == Av1Constants.TxClass2D ? 0 : 1)) * 12;
+            int eobExtraBase = (txSzCtx * 2 + ptype) * 9, eobBase = (txSzCtx * 2 + ptype) * 4;
+            bool lossless = _lossless;
+
+            // Range proof for the unchecked accesses (the same tables as the decoder's DecodeBaseLevels): last < info.Length;
+            // a position is below info.Length <= 1024 = the length of _level and at most that of _coef; its levels offset and
+            // every neighbour of it are below (adjH + 4) * stride <= 36 * 36 = the length of _lv; coeff_base contexts stay
+            // below 42 past cbBase and coeff_br contexts below 21 past brBase; the lookup tables cover every masked index.
+            if (last >= info.Length || info.Length > _level.Length || info.Length > _coef.Length || (adjH + 4) * stride > _lv.Length
+                || cbBase + 42 * 4 > _baseCost.Length || (brBase + 21) * 13 > _brCost.Length)
+                throw new InvalidOperationException("The coefficient block exceeds the encoder's buffers.");
+            Array.Clear(_lv, 0, (adjH + 4) * stride);
+            ref uint inf = ref MemoryMarshal.GetArrayDataReference(info);
+            ref int level = ref MemoryMarshal.GetArrayDataReference(_level);
+            ref float coef = ref MemoryMarshal.GetArrayDataReference(_coef);
+            ref byte lv = ref MemoryMarshal.GetArrayDataReference(_lv);
+            ref int baseCost = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_baseCost), (nint)cbBase);
+            ref byte magCtx = ref MemoryMarshal.GetReference(MagCtxTable);
+            ref byte brMag = ref MemoryMarshal.GetReference(BrMagTable);
+            ref byte levelByte = ref MemoryMarshal.GetReference(LevelByteTable);
+
+            double tail = double.PositiveInfinity;
+            end = 0;
+            for (int c = last; c >= 0; c--)
+            {
+                uint e = Unsafe.Add(ref inf, (nint)c);
+                nint pos = (nint)(e & 1023);
+                ref byte at = ref Unsafe.Add(ref lv, (nint)((e >> 10) & 2047));
+                int l = Math.Abs(Unsafe.Add(ref level, pos));
+                float signed = Unsafe.Add(ref coef, pos), a = MathF.Abs(signed);
+
+                int sum3 = 0, chosen = 0;
+                double keep = double.PositiveInfinity;
+                if (end > 0)
+                {
+                    sum3 = Unsafe.Add(ref at, 1) + Unsafe.Add(ref at, (nint)n1) + Unsafe.Add(ref at, (nint)n2);
+                    int sum5 = sum3 + Unsafe.Add(ref at, (nint)n3) + Unsafe.Add(ref at, (nint)n4);
+                    int ctx = (Unsafe.Add(ref magCtx, (nint)(sum5 & 15)) + (int)((e >> 21) & 63)) & ~((int)e >> 31);
+                    ref int costs = ref Unsafe.Add(ref baseCost, (nint)(ctx * 4));
+                    if (l == 0)
+                    {
+                        // The common case: nothing to decide, and nothing to store.
+                        tail += unit * costs;
+                        continue;
+                    }
+                    float step = pos == 0 ? dcStep : acStep;
+                    int sign = pos == 0 ? dcSignCost : BitCost, brCtx = brBase + Unsafe.Add(ref brMag, (nint)((sum3 >> 4) & 63)) + (int)((e >> 27) & 15);
+                    float whole = lossless ? 0 : a * a;
+                    int bits = Unsafe.Add(ref costs, (nint)Math.Min(l, 3)) + sign + (l > 2 ? HighCost(brCtx, l) : 0);
+                    float error = lossless ? 0 : a - l * step;
+                    keep = error * error - whole + unit * bits;
+                    chosen = l;
+                    if (rdoq)
+                    {
+                        int v = l - 1;
+                        bits = Unsafe.Add(ref costs, (nint)Math.Min(v, 3)) + (v == 0 ? 0 : sign) + (v > 2 ? HighCost(brCtx, v) : 0);
+                        error = a - v * step;
+                        float less = error * error - whole + unit * bits;
+                        if (less < keep)
+                        {
+                            keep = less;
+                            chosen = v;
+                        }
+                    }
+                    keep += tail;
+                }
+                else if (l == 0)
+                {
+                    continue;
+                }
+
+                if (end == 0 || rdoq)
+                {
+                    // The block ending here: the error of dropping what follows is already in the zero point.
+                    int eobPt = c < 1 ? 1 : BitOperations.Log2((uint)c) + 2, shift = eobPt - 3;
+                    int bits0 = _eobPtCost[eobPtBase + eobPt - 1] + (pos == 0 ? dcSignCost : BitCost);
+                    if (shift >= 0)
+                        bits0 += _eobExtraCost[(eobExtraBase + shift) * 2 + ((c >> shift) & 1)];
+                    if (unit * bits0 - a * a < keep || lossless)
+                    {
+                        float step = pos == 0 ? dcStep : acStep, whole = lossless ? 0 : a * a;
+                        int eobCtx = (eobBase + EobBaseContext(c, count)) * 3, brCtx = brBase + (int)((e >> 27) & 15);
+                        for (int v = l, stop = rdoq ? Math.Max(1, l - 1) : l; v >= stop; v--)
+                        {
+                            int bits = bits0 + _baseEobCost[eobCtx + Math.Min(v, 3) - 1] + (v > 2 ? HighCost(brCtx, v) : 0);
+                            float error = lossless ? 0 : a - v * step;
+                            float cost = error * error - whole + unit * bits;
+                            if (cost < keep)
+                            {
+                                keep = cost;
+                                chosen = v | int.MinValue; // marks the new end
+                            }
+                        }
+                    }
+                }
+                if (chosen < 0)
+                {
+                    chosen &= int.MaxValue;
+                    for (int i = c + 1; i < end; i++)
+                    {
+                        uint f = Unsafe.Add(ref inf, (nint)i);
+                        Unsafe.Add(ref level, (nint)(f & 1023)) = 0;
+                        Unsafe.Add(ref lv, (nint)((f >> 10) & 2047)) = 0;
+                    }
+                    end = c + 1;
+                }
+                tail = keep;
+                Unsafe.Add(ref level, pos) = signed < 0 ? -chosen : chosen;
+                at = Unsafe.Add(ref levelByte, (nint)Math.Min(chosen, 15));
+            }
+            return tail;
         }
 
         /// <summary>The coefficient contexts a transform block leaves behind, from the levels in <see cref="_level"/>.</summary>
@@ -388,7 +444,7 @@ internal sealed partial class Av1TileDecoder
             foreach (int partition in s_partitionOrder)
             {
                 if (!PartitionAllowed(size, partition, hasRows, hasCols)) continue;
-                if (forced >= 0 ? partition != forced : !WorthTrying(size, partition, hasRows && hasCols, best, smooth)) continue;
+                if (forced >= 0 ? partition != forced : !WorthTrying(r, c, size, partition, hasRows && hasCols, best, smooth)) continue;
 
                 double cost = 0;
                 if (size >= Av1Constants.Block8x8)
@@ -488,12 +544,50 @@ internal sealed partial class Av1TileDecoder
             return sub != Av1Constants.BlockInvalid && (_planes == 1 || _d.GetPlaneResidualSize(sub, 1) != Av1Constants.BlockInvalid);
         }
 
-        private bool WorthTrying(int size, int partition, bool whole, Av1PartitionNode? best, bool smooth)
+        private readonly int[] _sums = new int[64];
+        private readonly long[] _squares = new long[64];
+        private double _stepSquared;
+
+        /// <summary>Gathers the 8x8 moments of a superblock's source, for <see cref="Variance"/>.</summary>
+        private void MeasureSource(int r, int c)
+        {
+            double step = AcStep(0) / 8.0;
+            _stepSquared = step * step;
+            for (int i = 0; i < 64; i++)
+            {
+                int y = r + (i >> 3) * 2, x = c + (i & 7) * 2;
+                (_sums[i], _squares[i]) = y < _d._fh.MiRows && x < _d._fh.MiCols ? _pixels.SourceMoments(x * 4, y * 4) : (0, 0);
+            }
+        }
+
+        /// <summary>The variance of a square source block (8x8 or larger), in squared quantizer steps.</summary>
+        private double Variance(int r, int c, int size)
+        {
+            int n = Av1Constants.BlockWidth[size] >> 3, y = (r & 15) >> 1, x = (c & 15) >> 1;
+            long sum = 0, squares = 0;
+            for (int i = y; i < y + n; i++)
+            {
+                for (int j = x; j < x + n; j++)
+                {
+                    sum += _sums[i * 8 + j];
+                    squares += _squares[i * 8 + j];
+                }
+            }
+            double count = n * n * 64, mean = sum / count;
+            return (squares / count - mean * mean) / _stepSquared;
+        }
+
+        private bool WorthTrying(int r, int c, int size, int partition, bool whole, Av1PartitionNode? best, bool smooth)
         {
             if (!whole) return true; // few choices at the frame's edge, and one of them must be taken
-            if (partition == Av1Constants.PartitionNone) return true;
-            if (smooth && best is not null) return false; // the whole block already codes without a residual
             int width = Av1Constants.BlockWidth[size];
+            if (partition == Av1Constants.PartitionNone)
+                return width < 32 || double.IsPositiveInfinity(_search.SplitAbove) || Variance(r, c, size) <= _search.SplitAbove;
+            if (best is not null)
+            {
+                if (smooth) return false; // the whole block already codes without a residual
+                if (_search.KeepBelow > 0 && best.Partition == Av1Constants.PartitionNone && Variance(r, c, size) < _search.KeepBelow) return false;
+            }
             if (partition == Av1Constants.PartitionSplit) return width > Math.Max(8, _search.MinBlock) || width == 8 && _search.MinBlock == 4;
             if (partition <= Av1Constants.PartitionVert) return _search.Partitions >= 1 && width > _search.MinBlock;
             if (_search.Partitions < 2) return false;
@@ -560,7 +654,10 @@ internal sealed partial class Av1TileDecoder
 
             // Luma: screen every mode with a Hadamard cost, then code the survivors in full.
             int n = 0;
-            for (int mode = 0; mode < Av1Constants.IntraModes; mode++)
+            bool all = _random is not null || !_search.FastAngles;
+            if (!all)
+                n = ScreenModesFast(modeCdf);
+            for (int mode = all ? 0 : Av1Constants.IntraModes; mode < Av1Constants.IntraModes; mode++)
             {
                 if (_random is null || _random.Next(6) == 0 || mode == 12 && n == 0)
                 {
@@ -577,6 +674,24 @@ internal sealed partial class Av1TileDecoder
                 {
                     var centre = _candidates[i];
                     if (!IsDirectionalMode(centre.Mode)) continue;
+                    if (_search.FastAngles)
+                    {
+                        double less = ScreenLuma(centre.Mode, -2, modeCdf), more = ScreenLuma(centre.Mode, 2, modeCdf);
+                        _candidates[n++] = new(centre.Mode, -2, less);
+                        _candidates[n++] = new(centre.Mode, 2, more);
+                        if (Math.Min(less, more) < centre.Cost)
+                        {
+                            int side = less < more ? -1 : 1;
+                            _candidates[n++] = new(centre.Mode, side, ScreenLuma(centre.Mode, side, modeCdf));
+                            _candidates[n++] = new(centre.Mode, 3 * side, ScreenLuma(centre.Mode, 3 * side, modeCdf));
+                        }
+                        else
+                        {
+                            _candidates[n++] = new(centre.Mode, -1, ScreenLuma(centre.Mode, -1, modeCdf));
+                            _candidates[n++] = new(centre.Mode, 1, ScreenLuma(centre.Mode, 1, modeCdf));
+                        }
+                        continue;
+                    }
                     for (int angle = -3; angle <= 3; angle++)
                     {
                         if (angle != 0)
@@ -644,6 +759,35 @@ internal sealed partial class Av1TileDecoder
                 total += _lambdaUnit * (Cost(SkipCdf(), 1) - skipCost0) - _lambdaUnit * _zeroFlagCost;
             }
             return total;
+        }
+
+        // The directional modes by angle: 45, 67, 90, 113, 135, 157, 180, 203.
+        private static readonly int[] s_byAngle =
+        [
+            Av1Constants.D45Pred, Av1Constants.D67Pred, Av1Constants.VPred, Av1Constants.D113Pred,
+            Av1Constants.D135Pred, Av1Constants.D157Pred, Av1Constants.HPred, Av1Constants.D203Pred,
+        ];
+
+        /// <summary>Screens the smooth modes and every other direction, then the two directions beside the best one.</summary>
+        private int ScreenModesFast(ReadOnlySpan<ushort> modeCdf)
+        {
+            int n = 0;
+            foreach (int mode in (ReadOnlySpan<int>)[Av1Constants.DcPred, Av1Constants.SmoothPred, Av1Constants.PaethPred, Av1Constants.SmoothVPred, Av1Constants.SmoothHPred])
+                _candidates[n++] = new(mode, 0, ScreenLuma(mode, 0, modeCdf));
+            int best = 0;
+            double least = double.PositiveInfinity;
+            for (int i = 0; i < 8; i += 2)
+            {
+                double cost = ScreenLuma(s_byAngle[i], 0, modeCdf);
+                _candidates[n++] = new(s_byAngle[i], 0, cost);
+                if (cost < least) (least, best) = (cost, i);
+            }
+            foreach (int i in (ReadOnlySpan<int>)[best - 1, best + 1])
+            {
+                if (i is >= 0 and < 8)
+                    _candidates[n++] = new(s_byAngle[i], 0, ScreenLuma(s_byAngle[i], 0, modeCdf));
+            }
+            return n;
         }
 
         /// <summary>Under random choices, makes the next candidate win whatever it costs; returns the cost to fall back to if there is none.</summary>
@@ -807,28 +951,10 @@ internal sealed partial class Av1TileDecoder
                 if (Array.IndexOf(types, own) < 0) own = Av1Constants.DctDct;
                 if (_random is not null) own = types[_random.Next(types.Length)];
                 txType = own;
-                cost = QuantizeResidual(plane, startX, startY, tx, own, energy, out eob);
-                if (_random is null && types.Length > 1 && (eob > 0 || typeSearch > 0))
-                {
-                    bool swapped = false;
-                    foreach (int type in types)
-                    {
-                        if (type == own || (typeSearch == 0 && (type != Av1Constants.DctDct || eob == 0))) continue;
-                        if (!swapped)
-                        {
-                            Array.Copy(_level, _bestLevel, 1024);
-                            swapped = true;
-                        }
-                        double other = QuantizeResidual(plane, startX, startY, tx, type, energy, out int otherEob);
-                        if (other < cost)
-                        {
-                            (cost, txType, eob) = (other, type, otherEob);
-                            Array.Copy(_level, _bestLevel, 1024);
-                        }
-                    }
-                    if (swapped)
-                        Array.Copy(_bestLevel, _level, 1024);
-                }
+                if (_random is not null || types.Length == 1 || (typeSearch == 0 && own == Av1Constants.DctDct))
+                    cost = QuantizeResidual(plane, startX, startY, tx, own, energy, out eob);
+                else
+                    cost = SearchTxType(startX, startY, tx, own, typeSearch == 0 ? s_dctOnly : types, energy, out txType, out eob);
                 if (eob == 0)
                 {
                     txType = Av1Constants.DctDct;
@@ -839,6 +965,55 @@ internal sealed partial class Av1TileDecoder
             Reconstruct(plane, startX, startY, tx, txType, eob);
             UpdateContexts(plane, x4, y4, tx, eob);
             return cost;
+        }
+
+        private readonly float[][] _typeCoef = [.. Enumerable.Range(0, 8).Select(_ => new float[32 * 32])];
+
+        /// <summary>
+        /// Transforms the luma residual by the mode's own type and each of <paramref name="types"/>, ranks them by the size of
+        /// their coefficients, and prices the best few in full; the cheapest one's levels are left in place.
+        /// </summary>
+        private double SearchTxType(int startX, int startY, int tx, int own, int[] types, double energy, out int txType, out int eob)
+        {
+            int keep = Math.Min(_search.TxTypesPriced, _typeCoef.Length - 1);
+            int n = Math.Min(Av1Constants.TxWidth[tx], 32) * Math.Min(Av1Constants.TxHeight[tx], 32);
+            float threshold = AcStep(0) * Av1ForwardTransform.CoefficientScale(tx) / 8 * 0.6f;
+            Span<(long Magnitude, int Type)> ranked = stackalloc (long, int)[8];
+            int count = 0;
+            for (int i = -1; i < types.Length; i++)
+            {
+                int type = i < 0 ? own : types[i];
+                if (i >= 0 && type == own) continue;
+                // The slot past the kept ones is the one to fill next.
+                float[] coef = _typeCoef[count];
+                Av1ForwardTransform.Forward(_residual, coef, tx, type);
+                long magnitude = Av1ForwardTransform.Magnitude(coef, n, threshold);
+                int at = count;
+                while (at > 0 && magnitude < ranked[at - 1].Magnitude)
+                {
+                    if (at < ranked.Length) ranked[at] = ranked[at - 1];
+                    _typeCoef[at] = _typeCoef[at - 1];
+                    at--;
+                }
+                ranked[at] = (magnitude, type);
+                _typeCoef[at] = coef;
+                if (count < keep) count++;
+            }
+
+            double best = double.PositiveInfinity;
+            (txType, eob) = (own, 0);
+            float[] saved = _coef;
+            for (int i = 0; i < count; i++)
+            {
+                _coef = _typeCoef[i];
+                double cost = QuantizeCoefficients(0, startX, startY, tx, ranked[i].Type, energy, out int e);
+                if (cost >= best) continue;
+                (best, txType, eob) = (cost, ranked[i].Type, e);
+                (_level, _bestLevel) = (_bestLevel, _level);
+            }
+            (_level, _bestLevel) = (_bestLevel, _level);
+            _coef = saved;
+            return best;
         }
 
         private void SearchFilterIntra(Av1BlockChoice b, byte[] before, ref double best)

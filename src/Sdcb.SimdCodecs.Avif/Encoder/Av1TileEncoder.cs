@@ -13,6 +13,16 @@ internal sealed record Av1Search
     internal bool AngleDeltas { get; init; } = true;
     /// <summary>0: the mode's own transform type and DCT; 1: every type of the block's set for the chosen mode; 2: for every candidate.</summary>
     internal int TxTypes { get; init; } = 1;
+    /// <summary>How many of the transform types, the most compact by their coefficients' sum, are quantized and priced.</summary>
+    internal int TxTypesPriced { get; init; } = 2;
+    /// <summary>Screens the eight directions and their angle offsets coarse to fine instead of all of them.</summary>
+    internal bool FastAngles { get; init; } = true;
+    /// <summary>
+    /// The source variance, in squared quantizer steps, below which a block is not split and above which a 32x32 or 64x64
+    /// block is not tried whole.
+    /// </summary>
+    internal double KeepBelow { get; init; }
+    internal double SplitAbove { get; init; } = double.PositiveInfinity;
     /// <summary>Transform splits tried below the largest size.</summary>
     internal int TxDepth { get; init; } = 1;
     /// <summary>0: square blocks; 1: halves; 2: also the T-shaped and four-way partitions.</summary>
@@ -28,18 +38,19 @@ internal sealed record Av1Search
     internal int MotionRange { get; init; } = 32;
     internal int InterModes { get; init; } = 2;
 
+    // Tuned with the benchmark's encode command (BD-rate against CPU time); each step roughly buys 1-4% for 1.3-1.8 times the time.
     internal static Av1Search ForEffort(int effort) => effort switch
     {
-        0 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, Rdoq = false, FilterIntra = false, MinBlock = 8, MotionRange = 16, InterModes = 1 },
-        1 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, MinBlock = 8, MotionRange = 16, InterModes = 1 },
-        2 => new() { LumaModes = 1, ChromaModes = 1, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, MinBlock = 8, InterModes = 1 },
-        3 => new() { LumaModes = 2, ChromaModes = 1, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false },
-        4 => new() { LumaModes = 2, ChromaModes = 1, TxTypes = 1, TxDepth = 1, Partitions = 0 },
-        5 => new() { LumaModes = 2, ChromaModes = 2, TxTypes = 1, TxDepth = 1, Partitions = 1 },
-        6 => new() { LumaModes = 3, ChromaModes = 2, TxTypes = 1, TxDepth = 1, Partitions = 1, MotionRange = 64 },
-        7 => new() { LumaModes = 3, ChromaModes = 3, TxTypes = 2, TxDepth = 2, Partitions = 1, MotionRange = 64, InterModes = 3 },
-        8 => new() { LumaModes = 4, ChromaModes = 3, TxTypes = 2, TxDepth = 2, Partitions = 2, MotionRange = 64, InterModes = 3 },
-        _ => new() { LumaModes = 7, ChromaModes = 5, TxTypes = 2, TxDepth = 2, Partitions = 2, MotionRange = 128, InterModes = 4 },
+        0 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, Cfl = false, Rdoq = false, MinBlock = 8, KeepBelow = 2, SplitAbove = 1, MotionRange = 16, InterModes = 1 },
+        1 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, MinBlock = 8, KeepBelow = 1, SplitAbove = 1, MotionRange = 16, InterModes = 1 },
+        2 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, MinBlock = 8, KeepBelow = 0.3, SplitAbove = 1, InterModes = 1 },
+        3 => new() { LumaModes = 1, ChromaModes = 1, TxTypes = 1, TxDepth = 0, Partitions = 0, FilterIntra = false, MinBlock = 8, KeepBelow = 0.2, SplitAbove = 2, InterModes = 1 },
+        4 => new() { LumaModes = 1, ChromaModes = 1, TxTypes = 1, TxDepth = 0, Partitions = 0, KeepBelow = 0.1, SplitAbove = 2 },
+        5 => new() { LumaModes = 2, ChromaModes = 1, TxTypes = 1, TxDepth = 1, Partitions = 0, SplitAbove = 3 },
+        6 => new() { LumaModes = 2, ChromaModes = 2, TxTypes = 1, TxDepth = 1, Partitions = 1, SplitAbove = 3, MotionRange = 64 },
+        7 => new() { LumaModes = 3, ChromaModes = 2, TxTypes = 1, TxDepth = 2, TxTypesPriced = 3, Partitions = 1, SplitAbove = 10, MotionRange = 64, InterModes = 3 },
+        8 => new() { LumaModes = 3, ChromaModes = 3, TxTypes = 2, TxDepth = 2, TxTypesPriced = 3, FastAngles = false, Partitions = 2, MotionRange = 64, InterModes = 3 },
+        _ => new() { LumaModes = 6, ChromaModes = 5, TxTypes = 2, TxDepth = 2, TxTypesPriced = 7, FastAngles = false, Partitions = 2, MotionRange = 128, InterModes = 4 },
     };
 }
 
@@ -94,9 +105,9 @@ internal sealed partial class Av1TileDecoder
         private readonly Random? _random;
 
         private readonly float[] _residual = new float[64 * 64];
-        private readonly float[] _coef = new float[64 * 64];
-        private readonly int[] _level = new int[1024];
-        private readonly int[] _bestLevel = new int[1024];
+        private float[] _coef = new float[64 * 64];
+        private int[] _level = new int[1024];
+        private int[] _bestLevel = new int[1024];
         private readonly byte[] _lv = new byte[36 * 36];
 
         /// <summary>Where each 64x64 block's cdef_idx literal sits among the tile's symbols (3 bits reserved).</summary>
@@ -138,6 +149,7 @@ internal sealed partial class Av1TileDecoder
                 for (int c = d._miColStart; c < d._miColEnd; c += 16)
                 {
                     BuildCosts();
+                    MeasureSource(r, c);
                     d.ClearCdef(r, c);
                     d.ClearBlockDecodedFlags(r, c, 16);
                     SaveContexts(_superblockContexts, r, c, Av1Constants.Block64x64);

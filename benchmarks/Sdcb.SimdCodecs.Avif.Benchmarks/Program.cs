@@ -28,7 +28,7 @@ const string Usage = """
                                    each side with that ablation case and report the stage's own cost;
                                    --gcstats: each side's gen2 collections per rep, GC pause and page faults;
                                    --output-changed: time outputs that differ on purpose too, marked *)
-      encode [--images RE] [--mp N] [--efforts 4,6] [--speeds 6,8] [--sub 420|422|444] [--depth 8|10|12] [--webp] [--lossless]
+      encode [--images RE] [--mp N] [--efforts 4,6] [--speeds 6,8] [--sub 420|422|444] [--depth 8|10|12] [--webp] [--lossless] [--tune 4:KeepBelow=2,TxDepth=0;...]
                                    encoder BD-rate (or lossless size) and CPU time, ours vs libavif[aom], on the
                                    JPEG benchmark's corpus masters
       [--filter ...] [BDN args]    BenchmarkDotNet (AvifDecodeBenchmarks)
@@ -94,7 +94,8 @@ switch (command)
         var request = new EncodeBench.Request(Opt("--images"), double.Parse(Opt("--mp") ?? "0.5", System.Globalization.CultureInfo.InvariantCulture),
             List("--efforts", [4]), List("--speeds", [6]),
             Opt("--sub") switch { "444" => Sdcb.SimdCodecs.Avif.AvifSubsampling.Yuv444, "422" => Sdcb.SimdCodecs.Avif.AvifSubsampling.Yuv422, _ => Sdcb.SimdCodecs.Avif.AvifSubsampling.Yuv420 },
-            int.Parse(Opt("--depth") ?? "8"), double.Parse(Opt("--lambda") ?? "1", System.Globalization.CultureInfo.InvariantCulture), args.Contains("--webp"));
+            int.Parse(Opt("--depth") ?? "8"), double.Parse(Opt("--lambda") ?? "1", System.Globalization.CultureInfo.InvariantCulture), args.Contains("--webp"),
+            Opt("--tune")?.Split(';') ?? []);
         Console.WriteLine(args.Contains("--lossless") ? EncodeBench.RunLossless(request) : EncodeBench.Run(request));
         return 0;
     }
