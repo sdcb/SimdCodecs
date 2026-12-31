@@ -29,6 +29,8 @@ internal sealed class Av1FrameEncoder
     private readonly byte[] _sequencePayload;
     private readonly Av1DecoderSession _session = new();
 
+    internal Av1SequenceConfig Config => _config;
+
     internal Av1SequenceHeader Sequence { get; }
 
     /// <summary>The last frame as a decoder reconstructs it.</summary>
@@ -86,7 +88,7 @@ internal sealed class Av1FrameEncoder
 
     /// <summary>
     /// Encodes one frame (its edges extended, see <see cref="ExtendEdges"/>) and returns its temporal unit, with the
-    /// sequence header before a key frame.
+    /// sequence header before a key frame and no temporal delimiter, as files store it.
     /// </summary>
     internal byte[] Encode(Av1Picture source, bool key, CancellationToken cancellationToken = default)
     {
@@ -152,8 +154,6 @@ internal sealed class Av1FrameEncoder
             parts.Add(payloads[t]);
         }
         var output = new List<byte>();
-        if (!_config.Still)
-            Av1BitWriter.WriteObu(output, Av1Constants.ObuTemporalDelimiter);
         if (key)
             Av1BitWriter.WriteObu(output, Av1Constants.ObuSequenceHeader, _sequencePayload);
         Av1BitWriter.WriteObu(output, Av1Constants.ObuFrame, CollectionsMarshal.AsSpan(parts));

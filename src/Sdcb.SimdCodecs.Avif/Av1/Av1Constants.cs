@@ -408,6 +408,8 @@ internal static class Av1Constants
     internal static int SubsampledSize(int bSize, int subX, int subY)
     {
         if (subX == 0 && subY == 0) return bSize;
+        // The table marks every block taller than wide BLOCK_INVALID in 4:2:2.
+        if (subX == 1 && subY == 0 && BlockHeight[bSize] > BlockWidth[bSize]) return BlockInvalid;
         int w = Math.Max(4, BlockWidth[bSize] >> subX);
         int h = Math.Max(4, BlockHeight[bSize] >> subY);
         return (w, h) switch
