@@ -386,7 +386,7 @@ internal sealed partial class Av1TileDecoder
         }
 
         /// <summary>Marks a region as not yet coded, as it was before the first candidate was tried on it.</summary>
-        private void ForgetRegion(int r, int c, int size, bool decoded)
+        private void ForgetRegion(int r, int c, int size)
         {
             var d = _d;
             for (int p = 0; p < _planes; p++)
@@ -395,10 +395,33 @@ internal sealed partial class Av1TileDecoder
                 int w = Math.Max(1, Av1Constants.Num4x4BlocksWide[size] >> subX), h = Math.Max(1, Av1Constants.Num4x4BlocksHigh[size] >> subY);
                 int y = (r & 15) >> subY, x = (c & 15) >> subX;
                 for (int i = 0; i < h; i++)
-                    d._blockDecoded[p].AsSpan((y + i + 1) * BdStride + x + 1, w).Fill(decoded);
+                    d._blockDecoded[p].AsSpan((y + i + 1) * BdStride + x + 1, w).Clear();
             }
-            if (!decoded)
-                ForgetReferences(r, c, size);
+            ForgetReferences(r, c, size);
+        }
+
+        /// <summary>
+        /// Marks a block's transform blocks as decoded, exactly those the final pass codes: one that starts outside the frame
+        /// is not, one that crosses its edge is whole. The intra edges of later blocks depend on it.
+        /// </summary>
+        private void MarkBlock(Av1BlockChoice b)
+        {
+            var d = _d;
+            for (int p = 0; p < (d._hasChroma ? 3 : 1); p++)
+            {
+                int subX = p > 0 ? d._seq.SubsamplingX : 0, subY = p > 0 ? d._seq.SubsamplingY : 0;
+                int tx = _lossless ? Av1Constants.Tx4x4 : d.GetTxSize(p, b.TxSize), size = d.GetPlaneResidualSize(b.Size, p);
+                int w4 = Av1Constants.TxWidth[tx] >> 2, h4 = Av1Constants.TxHeight[tx] >> 2;
+                for (int y = 0; y < Av1Constants.Num4x4BlocksHigh[size]; y += h4)
+                {
+                    for (int x = 0; x < Av1Constants.Num4x4BlocksWide[size]; x += w4)
+                    {
+                        int x4 = (b.Col >> subX) + x, y4 = (b.Row >> subY) + y;
+                        if (x4 < d._fh.MiCols >> subX && y4 < d._fh.MiRows >> subY)
+                            MarkDecoded(p, x4, y4, w4, h4);
+                    }
+                }
+            }
         }
 
         private void ForgetReferences(int r, int c, int size)
@@ -457,7 +480,7 @@ internal sealed partial class Av1TileDecoder
                 if (cost >= bestCost) continue;
 
                 RestoreContexts(save.Before, r, c, size);
-                ForgetRegion(r, c, size, decoded: false);
+                ForgetRegion(r, c, size);
                 inPlace = false;
                 var node = new Av1PartitionNode { Partition = partition };
                 int sub = Av1Constants.PartitionSubsize(partition, size);
@@ -511,25 +534,27 @@ internal sealed partial class Av1TileDecoder
             {
                 MovePixels(save.Pixels, r, c, size, 0, _planes, save: false);
                 RestoreContexts(save.After, r, c, size);
-                ReplayModeInfo(best);
+                ForgetRegion(r, c, size);
+                ReplayBlocks(best);
             }
-            ForgetRegion(r, c, size, decoded: true);
             return bestCost;
         }
 
-        private void ReplayModeInfo(Av1PartitionNode node)
+        /// <summary>Puts back the mode info and availability of a tree's blocks.</summary>
+        private void ReplayBlocks(Av1PartitionNode node)
         {
             foreach (var block in node.Blocks)
             {
                 SetBlock(block.Row, block.Col, block.Size);
                 Load(block);
                 StoreModeInfo();
+                MarkBlock(block);
             }
             if (node.Children is null) return;
             foreach (var child in node.Children)
             {
                 if (child is not null)
-                    ReplayModeInfo(child);
+                    ReplayBlocks(child);
             }
         }
 
@@ -622,6 +647,9 @@ internal sealed partial class Av1TileDecoder
             }
             Load(block);
             StoreModeInfo();
+            for (int p = 0; p < (_d._hasChroma ? 3 : 1); p++)
+                ForgetBlockFlags(p, size);
+            MarkBlock(block);
             return cost;
         }
 
@@ -871,7 +899,7 @@ internal sealed partial class Av1TileDecoder
             int zeroFlags = 0;
             int w4 = Av1Constants.TxWidth[tx] >> 2, h4 = Av1Constants.TxHeight[tx] >> 2;
             // The block's own flags start clear; its earlier transform blocks become available as they are coded.
-            ForgetBlockFlags(0, size, false);
+            ForgetBlockFlags(0, size);
             int index = 0;
             for (int y = 0; y < Av1Constants.Num4x4BlocksHigh[size]; y += h4)
             {
@@ -915,13 +943,13 @@ internal sealed partial class Av1TileDecoder
             _zeroFlagCost = _lumaZeroFlagCost;
         }
 
-        private void ForgetBlockFlags(int plane, int size, bool decoded)
+        private void ForgetBlockFlags(int plane, int size)
         {
             var d = _d;
             int subX = plane > 0 ? d._seq.SubsamplingX : 0, subY = plane > 0 ? d._seq.SubsamplingY : 0;
             int w = Math.Max(1, Av1Constants.Num4x4BlocksWide[size] >> subX), h = Math.Max(1, Av1Constants.Num4x4BlocksHigh[size] >> subY);
             for (int i = 0; i < h; i++)
-                d._blockDecoded[plane].AsSpan((((d._miRow & 15) >> subY) + i + 1) * BdStride + ((d._miCol & 15) >> subX) + 1, w).Fill(decoded);
+                d._blockDecoded[plane].AsSpan((((d._miRow & 15) >> subY) + i + 1) * BdStride + ((d._miCol & 15) >> subX) + 1, w).Clear();
         }
 
         /// <summary>
@@ -1157,7 +1185,7 @@ internal sealed partial class Av1TileDecoder
             int w4 = Av1Constants.TxWidth[tx] >> 2, h4 = Av1Constants.TxHeight[tx] >> 2;
             for (int plane = 1; plane < 3; plane++)
             {
-                ForgetBlockFlags(plane, b.Size, false);
+                ForgetBlockFlags(plane, b.Size);
                 for (int y = 0; y < Av1Constants.Num4x4BlocksHigh[size]; y += h4)
                 {
                     for (int x = 0; x < Av1Constants.Num4x4BlocksWide[size]; x += w4)

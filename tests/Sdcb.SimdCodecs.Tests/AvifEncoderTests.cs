@@ -75,6 +75,34 @@ public sealed class AvifEncoderTests
         }
     }
 
+    /// <summary>
+    /// The final pass of a lossless encode reproduces the search's reconstruction, frame edges included: a block the search
+    /// found to need no residual is coded without one, so any difference would be a loss.
+    /// </summary>
+    [Fact]
+    public void Lossless_final_pass_equals_the_search()
+    {
+        foreach (var format in (AvifSubsampling[])[AvifSubsampling.Yuv400, AvifSubsampling.Yuv420, AvifSubsampling.Yuv422, AvifSubsampling.Yuv444])
+        {
+            for (int i = 0; i < 12; i++)
+            {
+                int w = 57 + i * 13, h = 133 - i * 9, chroma = format == AvifSubsampling.Yuv400 ? 0 : w * h;
+                // Diagonal bands between patches of noise: small blocks that the pixels above and to the right predict exactly.
+                var random = new Random(i);
+                int[] bands = [.. Enumerable.Range(0, w + h).Select(_ => random.Next(30, 220))];
+                ushort[] Plane(int slope) => [.. Enumerable.Range(0, w * h).Select(k =>
+                {
+                    int x = k % w, y = k / w;
+                    return (ushort)((x / 24 + y / 24) % 4 == slope ? random.Next(256) : bands[(x + y) / (3 + i % 5)]);
+                })];
+                ushort[] y = Plane(1);
+                byte[] file = AvifEncoder.EncodePlanes(y, Plane(2).AsSpan(0, chroma), Plane(3).AsSpan(0, chroma), w, h, 8, MatrixCoefficients.BT709,
+                    new() { Lossless = true, Subsampling = format, Effort = i % 10, VerifySearch = true }, Ct);
+                AvifDecoder.DecodePlanes(file, AvifContainer.Parse(file)).Y.AsSpan(0, y.Length).ToArray().ShouldBe(y, $"{format} {w}x{h}");
+            }
+        }
+    }
+
     [Fact]
     public void Lossless_sixteen_bit_pixels_keep_their_top_twelve_bits()
     {

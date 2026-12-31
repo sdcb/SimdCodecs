@@ -89,6 +89,7 @@ public sealed record AvifEncodeOptions : EncodeOptions
     internal int? QIndex { get; init; }
     /// <summary>For the benchmark's tuning: replaces the search that <see cref="Effort"/> names.</summary>
     internal Av1Search? Search { get; init; }
+    internal bool VerifySearch { get; init; }
 
     internal void Validate()
     {
@@ -360,6 +361,7 @@ public static class AvifEncoder
         Effort = options.Effort,
         LambdaScale = options.LambdaScale,
         Search = options.Search,
+        VerifySearch = options.VerifySearch,
         MaxDegreeOfParallelism = options.MaxDegreeOfParallelism == 0 ? -1 : options.MaxDegreeOfParallelism,
     };
 

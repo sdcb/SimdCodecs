@@ -329,13 +329,13 @@ internal static class EncodeBench
         {
             var cells = new List<string>();
             long reference = 0;
-            foreach (var encode in request.Speeds.Select(s => (Func<byte[]>)(() => Libaom(image, 100, s, null)))
+            foreach (var encode in request.Speeds.Select(s => (Func<byte[]>)(() => Libaom(image, 100, s, "psnr")))
                          .Concat(request.Efforts.Select(e => (Func<byte[]>)(() => Ours(image, new() { Lossless = true, Effort = e, MaxDegreeOfParallelism = 1 })))))
             {
                 var before = Process.GetCurrentProcess().TotalProcessorTime;
                 byte[] file = encode();
                 double cpu = (Process.GetCurrentProcess().TotalProcessorTime - before).TotalMilliseconds;
-                if (!DecodedLuma(file, image).AsSpan().SequenceEqual(image.Planes[0])) throw new InvalidOperationException("Not lossless.");
+                if (!DecodedLuma(file, image).AsSpan().SequenceEqual(image.Planes[0])) throw new InvalidOperationException($"Encoder {cells.Count} of {image.Name} is not lossless.");
                 if (reference == 0) reference = file.Length;
                 cells.Add(string.Create(CultureInfo.InvariantCulture, $"{file.Length / 1024.0:0} KB {(double)file.Length / reference - 1:+0.0%;-0.0%} {cpu:0} ms"));
             }

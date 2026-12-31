@@ -128,6 +128,24 @@ internal sealed partial class Av1TileDecoder
                 _saves[i] = new RegionSave();
         }
 
+        /// <summary>
+        /// For the tests: throws when a superblock's final reconstruction is not the one the search made. A lossless encode
+        /// relies on their being equal: a block found to need no residual is coded without one.
+        /// </summary>
+        internal bool VerifySearch { get; init; }
+
+        private void CheckSearch(int r, int c)
+        {
+            var searched = (ushort[])_saves[0].Pixels.Clone();
+            MovePixels(_saves[0].Pixels, r, c, Av1Constants.Block64x64, 0, _planes, save: true);
+            for (int p = 0; p < _planes; p++)
+            {
+                PlaneRectangle(p, r, c, Av1Constants.Block64x64, out _, out _, out int w, out int h);
+                if (!searched.AsSpan(p * 4096, w * h).SequenceEqual(_saves[0].Pixels.AsSpan(p * 4096, w * h)))
+                    throw new InvalidOperationException($"The final pass of the superblock at ({r}, {c}) differs from the search in plane {p}.");
+            }
+        }
+
         internal Av1CdfState Cdfs => _d._cdf;
         internal Av1SymbolEncoder Symbols => _sym;
 
@@ -155,10 +173,15 @@ internal sealed partial class Av1TileDecoder
                     SaveContexts(_superblockContexts, r, c, Av1Constants.Block64x64);
                     SearchPartition(r, c, Av1Constants.Block64x64, 0, double.PositiveInfinity, out var node);
 
+                    if (VerifySearch)
+                        MovePixels(_saves[0].Pixels, r, c, Av1Constants.Block64x64, 0, _planes, save: true);
+
                     RestoreContexts(_superblockContexts, r, c, Av1Constants.Block64x64);
                     d.ClearBlockDecodedFlags(r, c, 16);
                     ForgetReferences(r, c, Av1Constants.Block64x64);
                     CodePartition(node!, r, c, Av1Constants.Block64x64);
+                    if (VerifySearch)
+                        CheckSearch(r, c);
                 }
             }
         }

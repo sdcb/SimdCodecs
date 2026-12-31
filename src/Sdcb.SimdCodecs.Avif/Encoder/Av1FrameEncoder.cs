@@ -17,6 +17,7 @@ internal sealed record Av1EncoderSettings
     internal bool? ScreenContent { get; init; }
     internal double LambdaScale { get; init; } = 1;
     internal Av1Search? Search { get; init; }
+    internal bool VerifySearch { get; init; }
 }
 
 /// <summary>
@@ -120,7 +121,7 @@ internal sealed class Av1FrameEncoder
         {
             var decoder = new Av1TileDecoder(Sequence, fh, recon, state, _session);
             var random = _settings.RandomSeed is int seed ? new Random(seed * 31 + t) : null;
-            encoders[t] = new Av1TileDecoder.Encoder(decoder, Av1EncoderPixels.Create(source, recon), search, lambda, random);
+            encoders[t] = new Av1TileDecoder.Encoder(decoder, Av1EncoderPixels.Create(source, recon), search, lambda, random) { VerifySearch = _settings.VerifySearch };
             encoders[t].EncodeTile(t / fh.TileCols, t % fh.TileCols, cancellationToken);
             decoder.ReturnScratch();
         });
