@@ -38,11 +38,11 @@ internal sealed record Av1Search
     internal int MotionRange { get; init; } = 32;
     internal int InterModes { get; init; } = 2;
 
-    // Tuned with the benchmark's encode command (BD-rate against CPU time); each step roughly buys 1-4% for 1.3-1.8 times the time.
+    // Tuned with the benchmark's encode command (BD-rate against CPU time); each step buys a few percent for 1.2 to 2.5 times the time.
     internal static Av1Search ForEffort(int effort) => effort switch
     {
-        0 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, Cfl = false, Rdoq = false, MinBlock = 8, KeepBelow = 2, SplitAbove = 1, MotionRange = 16, InterModes = 1 },
-        1 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, MinBlock = 8, KeepBelow = 1, SplitAbove = 1, MotionRange = 16, InterModes = 1 },
+        0 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, Cfl = false, MinBlock = 8, KeepBelow = 4, SplitAbove = 0.3, MotionRange = 16, InterModes = 1 },
+        1 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, MinBlock = 8, KeepBelow = 1, SplitAbove = 0.3, MotionRange = 16, InterModes = 1 },
         2 => new() { LumaModes = 1, ChromaModes = 1, AngleDeltas = false, TxTypes = 0, TxDepth = 0, Partitions = 0, FilterIntra = false, MinBlock = 8, KeepBelow = 0.3, SplitAbove = 1, InterModes = 1 },
         3 => new() { LumaModes = 1, ChromaModes = 1, TxTypes = 1, TxDepth = 0, Partitions = 0, FilterIntra = false, MinBlock = 8, KeepBelow = 0.2, SplitAbove = 2, InterModes = 1 },
         4 => new() { LumaModes = 1, ChromaModes = 1, TxTypes = 1, TxDepth = 0, Partitions = 0, KeepBelow = 0.1, SplitAbove = 2 },

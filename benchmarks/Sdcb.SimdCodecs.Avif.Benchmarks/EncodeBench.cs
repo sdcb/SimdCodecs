@@ -24,7 +24,7 @@ internal static class EncodeBench
 
     private sealed record Contestant(string Name, int[] Qualities, Func<Image, int, byte[]> Encode);
 
-    internal sealed record Request(string? Images, double Megapixels, int[] Efforts, int[] Speeds, AvifSubsampling Subsampling, int BitDepth, double LambdaScale, bool Webp, string[] Tunings);
+    internal sealed record Request(string? Images, double Megapixels, int[] Efforts, int[] Speeds, AvifSubsampling Subsampling, int BitDepth, double LambdaScale, bool Webp, string[] Tunings, int Threads);
 
     private static string MastersDirectory =>
         Environment.GetEnvironmentVariable("AVIF_ENCODE_CORPUS")
@@ -133,32 +133,16 @@ internal static class EncodeBench
             MatrixCoefficients.SMPTE170M, options with { Subsampling = image.Subsampling });
 
     /// <summary>libavif + libaom on the same planes, one thread. Quality 100 with the identity-free matrix is lossless.</summary>
-    internal static unsafe byte[] Libaom(Image image, int quality, int speed, string? tune)
+    internal static unsafe byte[] Libaom(Image image, int quality, int speed, string? tune, int threads = 1)
     {
-        int format = image.Subsampling switch { AvifSubsampling.Yuv444 => AVIF_PIXEL_FORMAT_YUV444, AvifSubsampling.Yuv422 => AVIF_PIXEL_FORMAT_YUV422, _ => AVIF_PIXEL_FORMAT_YUV420 };
-        var img = avifImageCreate((uint)image.Width, (uint)image.Height, (uint)image.BitDepth, format);
+        var img = NewImage(image);
         var encoder = avifEncoderCreate();
         AvifRWData output = default;
         try
         {
-            img->YuvRange = AVIF_RANGE_FULL;
-            img->ColorPrimaries = 1;
-            img->TransferCharacteristics = 13;
-            img->MatrixCoefficients = 6;
-            Check(avifImageAllocatePlanes(img, AVIF_PLANES_YUV));
-            for (int p = 0; p < 3; p++)
-            {
-                byte* plane = avifImagePlane(img, p);
-                uint stride = avifImagePlaneRowBytes(img, p), w = avifImagePlaneWidth(img, p);
-                for (int i = 0; i < image.Planes[p].Length; i++)
-                {
-                    byte* row = plane + i / w * stride;
-                    if (image.BitDepth > 8) ((ushort*)row)[i % w] = image.Planes[p][i];
-                    else row[i % w] = (byte)image.Planes[p][i];
-                }
-            }
             encoder->CodecChoice = AVIF_CODEC_CHOICE_AOM;
-            encoder->MaxThreads = 1;
+            encoder->MaxThreads = threads;
+            encoder->AutoTiling = threads > 1 ? AVIF_TRUE : AVIF_FALSE;
             encoder->Speed = speed;
             encoder->Quality = quality;
             if (tune is not null)
@@ -172,11 +156,34 @@ internal static class EncodeBench
             avifEncoderDestroy(encoder);
             avifImageDestroy(img);
         }
+    }
 
-        static void Check(int rc)
+    private static unsafe void Check(int rc)
+    {
+        if (rc != AVIF_RESULT_OK) throw new InvalidOperationException($"libavif: {Marshal.PtrToStringUTF8((nint)avifResultToString(rc))}");
+    }
+
+    private static unsafe NativeAvifFull.AvifImage* NewImage(Image image)
+    {
+        int format = image.Subsampling switch { AvifSubsampling.Yuv444 => AVIF_PIXEL_FORMAT_YUV444, AvifSubsampling.Yuv422 => AVIF_PIXEL_FORMAT_YUV422, _ => AVIF_PIXEL_FORMAT_YUV420 };
+        var img = avifImageCreate((uint)image.Width, (uint)image.Height, (uint)image.BitDepth, format);
+        img->YuvRange = AVIF_RANGE_FULL;
+        img->ColorPrimaries = 1;
+        img->TransferCharacteristics = 13;
+        img->MatrixCoefficients = 6;
+        Check(avifImageAllocatePlanes(img, AVIF_PLANES_YUV));
+        for (int p = 0; p < 3; p++)
         {
-            if (rc != AVIF_RESULT_OK) throw new InvalidOperationException($"libavif: {Marshal.PtrToStringUTF8((nint)avifResultToString(rc))}");
+            byte* plane = avifImagePlane(img, p);
+            uint stride = avifImagePlaneRowBytes(img, p), w = avifImagePlaneWidth(img, p);
+            for (int i = 0; i < image.Planes[p].Length; i++)
+            {
+                byte* row = plane + i / w * stride;
+                if (image.BitDepth > 8) ((ushort*)row)[i % w] = image.Planes[p][i];
+                else row[i % w] = (byte)image.Planes[p][i];
+            }
         }
+        return img;
     }
 
     private static ushort[] DecodedLuma(byte[] file, Image image)
@@ -261,12 +268,12 @@ internal static class EncodeBench
         int[] sweep = [35, 50, 60, 70, 80, 90];
         var contestants = new List<Contestant>();
         foreach (int speed in request.Speeds)
-            contestants.Add(new($"aom s{speed} tune=psnr", sweep, (i, q) => Libaom(i, q, speed, "psnr")));
-        contestants.Add(new($"aom s{request.Speeds[0]} default", sweep, (i, q) => Libaom(i, q, request.Speeds[0], null)));
+            contestants.Add(new($"aom s{speed} tune=psnr", sweep, (i, q) => Libaom(i, q, speed, "psnr", request.Threads)));
+        contestants.Add(new($"aom s{request.Speeds[0]} default", sweep, (i, q) => Libaom(i, q, request.Speeds[0], null, request.Threads)));
         if (request.Webp)
             contestants.Add(new("our WebP effort 4", [20, 40, 60, 75, 85, 93], (i, q) => ImageCodecs.Encode(i.Rgb, i.Width, i.Height, PixelFormat.Rgb24, ImageFormat.Webp, options: new Webp.WebpLossyEncodeOptions { Quality = q })));
         foreach (int effort in request.Efforts)
-            contestants.Add(new($"ours effort {effort}", [30, 48, 62, 74, 84, 93], (i, q) => Ours(i, new() { Quality = q, Effort = effort, MaxDegreeOfParallelism = 1, LambdaScale = request.LambdaScale })));
+            contestants.Add(new($"ours effort {effort}", [30, 48, 62, 74, 84, 93], (i, q) => Ours(i, new() { Quality = q, Effort = effort, MaxDegreeOfParallelism = request.Threads, LambdaScale = request.LambdaScale })));
 
         foreach (string tuning in request.Tunings)
         {
@@ -280,19 +287,19 @@ internal static class EncodeBench
                 var property = typeof(Av1Search).GetProperty(pair[0], System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
                 property.SetValue(search, Convert.ChangeType(pair[1], property.PropertyType, CultureInfo.InvariantCulture));
             }
-            contestants.Add(new($"ours {tuning}", [30, 48, 62, 74, 84, 93], (i, q) => Ours(i, new() { Quality = q, Effort = effort, MaxDegreeOfParallelism = 1, LambdaScale = request.LambdaScale, Search = search })));
+            contestants.Add(new($"ours {tuning}", [30, 48, 62, 74, 84, 93], (i, q) => Ours(i, new() { Quality = q, Effort = effort, MaxDegreeOfParallelism = request.Threads, LambdaScale = request.LambdaScale, Search = search })));
         }
 
         var sb = new StringBuilder();
-        sb.AppendLine(CultureInfo.InvariantCulture, $"{images.Count} images of about {request.Megapixels} MP, {request.Subsampling} {request.BitDepth}-bit; BD-rate against {contestants[0].Name}, CPU time at one thread.");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"{images.Count} images of about {request.Megapixels} MP, {request.Subsampling} {request.BitDepth}-bit; BD-rate against {contestants[0].Name}, {request.Threads} thread(s).");
         sb.AppendLine();
-        sb.AppendLine("| Encoder | BD-rate PSNR-Y | BD-rate SSIM-Y | CPU ms / MP | " + string.Join(" | ", images.Select(i => i.Name)) + " |");
-        sb.AppendLine("|---|---:|---:|---:|" + string.Concat(images.Select(_ => "---:|")));
+        sb.AppendLine("| Encoder | BD-rate PSNR-Y | BD-rate SSIM-Y | CPU ms / MP | Wall ms / MP | " + string.Join(" | ", images.Select(i => i.Name)) + " |");
+        sb.AppendLine("|---|---:|---:|---:|---:|" + string.Concat(images.Select(_ => "---:|")));
         var curves = new List<Point>[contestants.Count, images.Count];
         double megapixels = images.Sum(i => i.Width * (double)i.Height) / 1e6;
         for (int c = 0; c < contestants.Count; c++)
         {
-            double cpu = 0;
+            double cpu = 0, wall = 0;
             var contestant = contestants[c];
             if (contestant.Name.StartsWith("ours", StringComparison.Ordinal))
                 contestant.Encode(images[0], contestant.Qualities[0]); // past the first tier
@@ -302,7 +309,9 @@ internal static class EncodeBench
                 foreach (int q in contestant.Qualities)
                 {
                     var before = Process.GetCurrentProcess().TotalProcessorTime;
+                    long started = Stopwatch.GetTimestamp();
                     byte[] file = contestant.Encode(images[i], q);
+                    wall += Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     cpu += (Process.GetCurrentProcess().TotalProcessorTime - before).TotalMilliseconds;
                     curves[c, i].Add(Score(images[i], file));
                 }
@@ -311,11 +320,123 @@ internal static class EncodeBench
             double[] ssim = [.. Enumerable.Range(0, images.Count).Select(i => BdRate(curves[0, i], curves[c, i], p => p.Ssim))];
             // The drawn screen is reported in its own column and left out of the photographs' mean.
             double Mean(double[] rates) => rates.Where((_, i) => images.Count == 1 || images[i].Name != "screen").Average();
-            string row = string.Create(CultureInfo.InvariantCulture, $"| {contestant.Name} | {Mean(psnr):+0.0%;-0.0%} | {Mean(ssim):+0.0%;-0.0%} | {cpu / contestant.Qualities.Length / megapixels:0} | {string.Join(" | ", psnr.Select(p => p.ToString("+0.0%;-0.0%", CultureInfo.InvariantCulture)))} |");
+            string row = string.Create(CultureInfo.InvariantCulture, $"| {contestant.Name} | {Mean(psnr):+0.0%;-0.0%} | {Mean(ssim):+0.0%;-0.0%} | {cpu / contestant.Qualities.Length / megapixels:0} | {wall / contestant.Qualities.Length / megapixels:0} | {string.Join(" | ", psnr.Select(p => p.ToString("+0.0%;-0.0%", CultureInfo.InvariantCulture)))} |");
             sb.AppendLine(row);
             Console.Error.WriteLine(row);
         }
         return sb.ToString();
+    }
+
+    /// <summary>What each quality gives: mean bits per pixel, PSNR-Y and SSIM-Y of the photographs, beside our WebP and JPEG at the same number.</summary>
+    internal static string RunQuality(Request request)
+    {
+        var images = Load(request.Images, request.Megapixels, AvifSubsampling.Yuv420, 8).Where(i => i.Name != "screen").ToList();
+        var sb = new StringBuilder("| Quality | AVIF bpp / PSNR-Y / SSIM-Y dB | libavif[aom] s6 | WebP | JPEG |\n|---:|---:|---:|---:|---:|\n");
+        foreach (int q in (int[])[20, 40, 60, 75, 85, 95])
+        {
+            string Cell(Func<Image, byte[]> encode)
+            {
+                Point[] points = [.. images.Select(i => Score(i, encode(i)))];
+                return string.Create(CultureInfo.InvariantCulture, $"{images.Zip(points, (i, p) => p.Bytes * 8.0 / (i.Width * i.Height)).Average():0.00} / {points.Average(p => p.Psnr):0.0} / {points.Average(p => p.Ssim):0.0}");
+            }
+            byte[] Facade(Image i, ImageFormat format, EncodeOptions options) => ImageCodecs.Encode(i.Rgb, i.Width, i.Height, PixelFormat.Rgb24, format, options: options);
+            sb.AppendLine($"| {q} | {Cell(i => Ours(i, new() { Quality = q }))} | {Cell(i => Libaom(i, q, 6, null))} | {Cell(i => Facade(i, ImageFormat.Webp, new Webp.WebpLossyEncodeOptions { Quality = q }))} | {Cell(i => Facade(i, ImageFormat.Jpeg, new Jpeg.JpegEncodeOptions { Quality = q }))} |");
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Re-encodes an animated fixture's first frames as a sequence: ours with inter frames, ours with key frames only, and libaom.</summary>
+    internal static unsafe string RunAnimation(Request request)
+    {
+        var sb = new StringBuilder("| Fixture | Encoder | BD-rate PSNR-Y | CPU ms / MP |\n|---|---|---:|---:|\n");
+        foreach (string name in AvifInputs.AnimFixtures.Where(f => request.Images is null || Regex.IsMatch(f, request.Images)))
+        {
+            byte[] data = File.ReadAllBytes(Path.Combine(AvifInputs.ResolveDirectory()!, name));
+            if (!ImageCodecs.TryOpenFrames(data, out var reader)) continue;
+            var frames = new List<Image>();
+            using (reader)
+            {
+                for (int i = 0; i < Math.Min(12, reader.FrameCount); i++)
+                {
+                    if (!reader.TryDecodeFrame(i, out var decoded)) throw new InvalidOperationException($"{name} frame {i}");
+                    using (decoded)
+                    {
+                        var rgb = new byte[decoded.Width * decoded.Height * 3];
+                        PixelConverter.TryConvert(decoded, rgb, 0, PixelFormat.Rgb24);
+                        frames.Add(Planes(name, rgb, decoded.Width, decoded.Height, AvifSubsampling.Yuv420, 8));
+                    }
+                }
+            }
+            byte[] Mine(int quality, int distance) => AvifEncoder.EncodeAnimation([.. frames.Select(f => new AvifAnimationFrame(f.Rgb, TimeSpan.FromMilliseconds(40)))],
+                frames[0].Width, frames[0].Height, PixelFormat.Rgb24, new() { Quality = quality, Effort = request.Efforts[0], MaxKeyframeDistance = distance, MaxDegreeOfParallelism = 1 });
+            Point ScoreAll(byte[] file)
+            {
+                if (!ImageCodecs.TryOpenFrames(file, out var r)) throw new InvalidOperationException("The sequence does not open.");
+                using (r)
+                {
+                    double psnr = 0;
+                    for (int i = 0; i < frames.Count; i++)
+                    {
+                        if (!r.TryDecodeFrame(i, out var decoded)) throw new InvalidOperationException($"Frame {i} does not decode.");
+                        using (decoded)
+                        {
+                            var rgb = new byte[frames[i].Rgb.Length];
+                            PixelConverter.TryConvert(decoded, rgb, 0, PixelFormat.Rgb24);
+                            ushort[] a = frames[i].Planes[0], b = Planes("", rgb, frames[i].Width, frames[i].Height, AvifSubsampling.Yuv420, 8).Planes[0];
+                            double sum = 0;
+                            for (int k = 0; k < a.Length; k++) sum += (a[k] - b[k]) * (a[k] - b[k]);
+                            psnr += 10 * Math.Log10(255.0 * 255 * a.Length / Math.Max(1, sum));
+                        }
+                    }
+                    return new(file.Length, psnr / frames.Count, 0);
+                }
+            }
+            List<Point>? reference = null;
+            double megapixels = frames.Sum(f => f.Width * (double)f.Height) / 1e6;
+            foreach (var (label, qualities, encode) in ((string, int[], Func<int, byte[]>)[])
+                     [
+                         ($"aom s{request.Speeds[0]} tune=psnr", [35, 50, 65, 80, 90], q => LibaomSequence(frames, q, request.Speeds[0])),
+                         ($"ours effort {request.Efforts[0]}", [30, 48, 62, 76, 90], q => Mine(q, 0)),
+                         ($"ours effort {request.Efforts[0]}, key frames only", [30, 48, 62, 76, 90], q => Mine(q, 1)),
+                     ])
+            {
+                var before = Process.GetCurrentProcess().TotalProcessorTime;
+                byte[][] files = [.. qualities.Select(encode)];
+                double cpu = (Process.GetCurrentProcess().TotalProcessorTime - before).TotalMilliseconds / qualities.Length / megapixels;
+                List<Point> points = [.. files.Select(ScoreAll)];
+                reference ??= points;
+                sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"| {name} | {label} | {BdRate(reference, points, p => p.Psnr):+0.0%;-0.0%} | {cpu:0} |"));
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static unsafe byte[] LibaomSequence(List<Image> frames, int quality, int speed)
+    {
+        var encoder = avifEncoderCreate();
+        AvifRWData output = default;
+        try
+        {
+            encoder->CodecChoice = AVIF_CODEC_CHOICE_AOM;
+            encoder->MaxThreads = 1;
+            encoder->Speed = speed;
+            encoder->Quality = quality;
+            encoder->Timescale = 25;
+            Check(avifEncoderSetCodecSpecificOption(encoder, "tune", "psnr"));
+            foreach (var frame in frames)
+            {
+                var img = NewImage(frame);
+                try { Check(avifEncoderAddImage(encoder, img, 1, AVIF_ADD_IMAGE_FLAG_NONE)); }
+                finally { avifImageDestroy(img); }
+            }
+            Check(avifEncoderFinish(encoder, &output));
+            return new ReadOnlySpan<byte>(output.Data, (int)output.Size).ToArray();
+        }
+        finally
+        {
+            avifRWDataFree(&output);
+            avifEncoderDestroy(encoder);
+        }
     }
 
     /// <summary>Lossless size and CPU time on the same planes (libaom at quality 100 is lossless).</summary>

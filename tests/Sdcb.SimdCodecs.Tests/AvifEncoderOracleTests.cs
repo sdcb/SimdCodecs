@@ -13,7 +13,7 @@ namespace Sdcb.SimdCodecs.Tests;
 /// </summary>
 public sealed class AvifEncoderOracleTests
 {
-    public static TheoryData<int, string> Matrix => Av1EncoderCoreTests.Matrix;
+    public static TheoryData<int, string> Matrix => AvifEncoderCoreTests.Matrix;
 
     private static ushort[] Samples(Av1Picture picture, int plane)
     {
@@ -34,7 +34,7 @@ public sealed class AvifEncoderOracleTests
         var expected = new List<ushort[][]>();
         for (int i = 0; i < frames; i++)
         {
-            samples.Add(encoder.Encode(Av1EncoderCoreTests.Source(encoder, settings.RandomSeed ?? 1, i * 3), key: i == 0, TestContext.Current.CancellationToken));
+            samples.Add(encoder.Encode(AvifEncoderCoreTests.Source(encoder, settings.RandomSeed ?? 1, i * 3), key: i == 0, TestContext.Current.CancellationToken));
             var r = encoder.Reconstruction!;
             expected.Add([.. Enumerable.Range(0, r.PlaneCount).Select(p => Samples(r, p))]);
         }
@@ -61,10 +61,10 @@ public sealed class AvifEncoderOracleTests
     {
         AvifNativeDecoder.RequireOrSkip();
         foreach (int q in (int[])[0, 1, 90, 255])
-            Check(Av1EncoderCoreTests.Config(150, 106, depth, format), new() { QIndex = q, Effort = 5 }, 1);
+            Check(AvifEncoderCoreTests.Config(150, 106, depth, format), new() { QIndex = q, Effort = 5 }, 1);
         for (int seed = 0; seed < 16; seed++)
         {
-            Check(Av1EncoderCoreTests.Config(97 + seed * 5, 141 - seed * 7, depth, format), new()
+            Check(AvifEncoderCoreTests.Config(97 + seed * 5, 141 - seed * 7, depth, format), new()
             {
                 QIndex = seed % 4 == 0 ? 0 : 15 + seed * 15, RandomSeed = seed, ScreenContent = seed % 2 == 1,
                 ExtraTileCols = seed % 3 == 2 ? 1 : 0, ExtraTileRows = seed % 5 == 4 ? 1 : 0,
@@ -72,15 +72,26 @@ public sealed class AvifEncoderOracleTests
         }
     }
 
+    /// <summary>A frame wider than 4096 samples must be split into tiles, and one of more than 4096 x 2304 likewise.</summary>
+    [Theory]
+    [InlineData(4168, 72)]
+    [InlineData(72, 5000)]
+    public void Frames_beyond_one_tiles_limits(int width, int height)
+    {
+        AvifNativeDecoder.RequireOrSkip();
+        Check(AvifEncoderCoreTests.Config(width, height, 8, "420"), new() { QIndex = 120, Effort = 1 }, 1);
+        Check(AvifEncoderCoreTests.Config(width, height, 10, "444", still: false), new() { QIndex = 120, Effort = 1 }, 2);
+    }
+
     [Theory]
     [MemberData(nameof(Matrix))]
     public void Sequences(int depth, string format)
     {
         AvifNativeDecoder.RequireOrSkip();
-        Check(Av1EncoderCoreTests.Config(120, 90, depth, format, still: false), new() { QIndex = 80, Effort = 5 }, 4);
+        Check(AvifEncoderCoreTests.Config(120, 90, depth, format, still: false), new() { QIndex = 80, Effort = 5 }, 4);
         for (int seed = 0; seed < 10; seed++)
         {
-            Check(Av1EncoderCoreTests.Config(101 + seed * 9, 75 + seed * 6, depth, format, still: false), new()
+            Check(AvifEncoderCoreTests.Config(101 + seed * 9, 75 + seed * 6, depth, format, still: false), new()
             {
                 QIndex = seed % 5 == 0 ? 0 : 20 + seed * 23, RandomSeed = seed, ScreenContent = seed % 2 == 1, ExtraTileCols = seed % 3 == 2 ? 1 : 0,
             }, 4);

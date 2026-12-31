@@ -10,7 +10,7 @@ namespace Sdcb.SimdCodecs.Tests;
 /// decoder decodes, sample for sample, over every bit depth and chroma format, with the search's own choices and with
 /// random ones (which reach the syntax the search seldom picks). A lossless frame decodes to its source.
 /// </summary>
-public sealed class Av1EncoderCoreTests
+public sealed class AvifEncoderCoreTests
 {
     [Fact]
     public void Symbols_decode_to_what_was_encoded()

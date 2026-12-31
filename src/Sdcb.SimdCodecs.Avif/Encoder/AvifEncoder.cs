@@ -31,8 +31,11 @@ public readonly record struct AvifContentLight(ushort MaxContentLightLevel, usho
 /// <summary>Options for <see cref="AvifEncoder"/>, for still pictures and animations.</summary>
 public sealed record AvifEncodeOptions : EncodeOptions
 {
-    /// <summary>Lossy quality, 0 (smallest) to 100 (best). Ignored when <see cref="Lossless"/>.</summary>
-    public int Quality { get; init; } = 75;
+    /// <summary>
+    /// Lossy quality, 0 (smallest) to 100 (best). The scale runs close to libavif's, and so does the default: about the
+    /// fidelity of a JPEG of quality 80 to 85. Ignored when <see cref="Lossless"/>.
+    /// </summary>
+    public int Quality { get; init; } = 60;
 
     /// <summary>
     /// Code every sample exactly. RGB pixels are stored as GBR 4:4:4 (grey ones as 4:0:0); 16-bit input is exact to the

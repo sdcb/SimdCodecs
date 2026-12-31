@@ -19,6 +19,7 @@
 | [PNG](known-gaps/png.md) | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ | ✅ | ✅ |
 | [TIFF](known-gaps/tiff.md) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | | ✅ | ⚠️ | |
 | [WebP](known-gaps/webp.md) | ✅ | ✅ | ✅ | ✅ | | | ⚠️ | ⚠️ | ✅ | ✅ |
+| [AVIF](known-gaps/avif.md) | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ | ✅ | ⚠️ |
 | [GIF](known-gaps/gif.md) | ✅ | ✅ | ✅ | ⚠️ | | | | | | |
 | [BMP](known-gaps/bmp.md) | ✅ | ✅ | | ✅ | | | | | ✅ | ✅ |
 | [ICO / CUR](known-gaps/ico.md) | ✅ | ✅ | ✅ | ✅ | | | | | | ✅ |
@@ -41,12 +42,14 @@ BMP 和 ICO（解码和编码）也已调优，基准项目是 `Sdcb.SimdCodecs.
 
 HEIF 解码也已调优（M3），基准项目是 `Sdcb.SimdCodecs.Heif.Benchmarks`：单核 HEVC 阶段快于 libde265，端到端快于 libheif，每个 tile 解完直接写进调用方缓冲区，见 [HEIF](known-gaps/heif.md)。
 
+AVIF 编码的基准项目是 `Sdcb.SimdCodecs.Avif.Benchmarks`（`encode` 命令）：默认力度的体积小于 libaom speed 6，但 CPU 时间约为它的两倍，速度还没调到位，见 [AVIF](known-gaps/avif.md)。
+
 **未调优**：TIFF、JBIG2、GIF（解码和编码）、EXIF。JPEG 2000 已有基准项目：单核约为 libopenjp2 的 2×，tile 内的 code-block、小波、分量变换已多核并行（全核约为开多线程的 libopenjp2 的 1.15–1.75×），单核的算术解码优化尚未开始。JBIG2、GIF、JPEG 2000 的门面路径比较朴素：`TryDecodeInto` 先完整解码出一张图，再整帧转换成目标像素格式，中间会分配一整帧内存；JPEG、PNG、WebP、整数采样的 TIFF 则是直接写进调用方的缓冲区。
 
 ### 门面与公共接口
 
 - **HEIF 要显式注册。** HEVC 有专利负担，`Sdcb.SimdCodecs.Heif` 不在元包里，门面也不引用它；安装后调用一次 `ImageCodecs.Register(HeifImageDecoder.Registration)`，门面的全部入口才会处理 HEIF。注册前 `DetectFormat` 仍报 `ImageFormat.Heif`，但 `IsDecodable` 为 `false`、`Try*` 返回 `false`。注册是进程级的：幂等、线程安全、 不能撤销；注册的编解码器排在内置的之后嗅探。没有反注册、优先级、按名字查找，这是有意保持最小。
-- **编码器会话的流式程度不一。** JPEG 的 baseline 标准表、PNG 静态图、TIFF、QOI、PNM，以及满足固定尺寸条件的 BMP 会在行到达时写出编码数据；`OptimizeHuffman` / progressive JPEG、PNG 的 `LosslessReduction` / `Quantize` / APNG、BMP 的 bottom-up / palette / auto 选项，以及 WebP、GIF、ICO 等仍在 `Commit` 前缓冲整幅图。所有变体都通过同一个会话接口，`IsStreaming` 表示当前选项是否真的流式。
+- **编码器会话的流式程度不一。** JPEG 的 baseline 标准表、PNG 静态图、TIFF、QOI、PNM，以及满足固定尺寸条件的 BMP 会在行到达时写出编码数据；`OptimizeHuffman` / progressive JPEG、PNG 的 `LosslessReduction` / `Quantize` / APNG、BMP 的 bottom-up / palette / auto 选项，以及 WebP、AVIF、GIF、ICO 等仍在 `Commit` 前缓冲整幅图。所有变体都通过同一个会话接口，`IsStreaming` 表示当前选项是否真的流式。
 - **所有 codec 都接受任意 2 的幂作为 `DecodeOptions.ScaleDenominator`，但只有部分是原生的。** JPEG 原生支持 2、4、8（DCT 域缩放）；JPEG 2000 原生支持不超过 2 的分解级数次方的任意 2 的幂（略去高分辨率级别，与 `opj_decompress -r` 一致），但 SIZ 原点不为 0 的图没有原生缩减。超出原生范围的分母先按最大的原生分母解码，再用冻结的 box 滤波缩小（见 [API 设计](api-design.md)）。PNG（非隔行）、WebP 有损静态图和 HEIF（tile 边界与 box 对齐时）边解码边缩小，不持有整帧，峰值内存约为输出加几行，但每个像素仍要解码，耗时与整幅解码相近。其他 codec 整幅解码后再缩小，结果相同，没有加速。`TryGetClosestSize` 只报告原生尺寸（JPEG、JPEG 2000 之外报告原尺寸）。
 - **区域解码只在部分格式上按需。** `DecodeOptions.Region` 对所有 codec 都可用，按需读取的有：HEIF（只解码与区域相交的网格 tile，只转换区域内的像素）、AVIF（只解码区域需要的网格 cell：区域覆盖的，加上 4 像素以内、区域边缘像素插值色度要读到的相邻 cell；只转换区域内的像素）、TIFF（只读与区域相交的条带或分块）、JPEG、PNG（非隔行）和 WebP 有损静态图；其他格式是整幅解码后裁剪，语义一致，没有性能收益。JPEG 只持有 MCU 行条带和区域本身，只对区域内的行做上采样和色彩转换，所以超过 2 GB 的大图也能取区域；但每个 MCU 仍要熵解码和 IDCT（baseline 码流没有可跳转的索引），耗时接近整幅解码，按 restart 间隔跳过熵解码留给 2.x。PNG 和 WebP 解到区域需要的最后一行就停：区域上方的行仍要解压，区域下方的数据不读也不校验，所以一个文件取区域成功、整幅解码却可能失败。
 - **整幅输出受单个数组 2 GB 上限约束。** 输出光栅超过 `Array.MaxLength` 字节时，`TryDecode` 返回 false， `ImageDecoder` 的 `Decode` 抛出 `InvalidDataException` 并提示改用缩放或区域解码；`RasterImage` 的工厂方法抛出 `ArgumentOutOfRangeException`。JPEG progressive 或分多次扫描的帧要整帧保存系数，总样本数上限为 `int.MaxValue`， 缩放解码也不例外。
@@ -66,6 +69,7 @@ HEIF 解码也已调优（M3），基准项目是 `Sdcb.SimdCodecs.Heif.Benchmar
 - [PNG](known-gaps/png.md)
 - [TIFF](known-gaps/tiff.md)
 - [WebP](known-gaps/webp.md)
+- [AVIF](known-gaps/avif.md)
 - [GIF](known-gaps/gif.md)
 - [BMP](known-gaps/bmp.md)
 - [ICO / CUR](known-gaps/ico.md)

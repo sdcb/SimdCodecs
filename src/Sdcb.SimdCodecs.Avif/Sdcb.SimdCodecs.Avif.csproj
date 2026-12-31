@@ -12,8 +12,8 @@
     <PackageId>Sdcb.SimdCodecs.Avif</PackageId>
     <Product>Sdcb.SimdCodecs.Avif</Product>
     <Authors>sdcb</Authors>
-    <Description>Pure-managed AVIF decoder for .NET: ISOBMFF container (ISO/IEC 14496-12 / 23008-12), AVIF item and sequence model (AOM AVIF v1.1.0), and AV1 decoding across Main (0), High (1) and Professional (2) profiles (8, 10 and 12 bits; 4:2:0, 4:2:2, 4:4:4 and 4:0:0), grids, alpha, HDR / gain maps, transforms and animated sequences.</Description>
-    <PackageTags>avif av1 image codec decoder isobmff grid animation aot</PackageTags>
+    <Description>Pure-managed AVIF decoder and encoder for .NET: ISOBMFF container (ISO/IEC 14496-12 / 23008-12), AVIF item and sequence model (AOM AVIF v1.1.0), and AV1 decoding across Main (0), High (1) and Professional (2) profiles (8, 10 and 12 bits; 4:2:0, 4:2:2, 4:4:4 and 4:0:0), grids, alpha, HDR / gain maps, transforms and animated sequences. Encodes stills and animations, lossy and lossless, in every bit depth and chroma format, with alpha and metadata.</Description>
+    <PackageTags>avif av1 image codec decoder encoder isobmff grid animation aot</PackageTags>
     <RepositoryUrl>https://github.com/sdcb/SimdCodecs.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/sdcb/SimdCodecs</PackageProjectUrl>

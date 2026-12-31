@@ -1,8 +1,21 @@
 # Sdcb.SimdCodecs.Avif
 
-Pure-managed AVIF decoder for .NET 10. Reads ISOBMFF containers (ISO/IEC 14496-12), the HEIF / AVIF item and sequence models (ISO/IEC 23008-12, MIAF 23000-22, AOM AVIF v1.1.0), and decodes AV1 bitstreams (AOM AV1 Bitstream & Decoding Process Specification).
+Pure-managed AVIF decoder and encoder for .NET 10. Reads ISOBMFF containers (ISO/IEC 14496-12), the HEIF / AVIF item and sequence models (ISO/IEC 23008-12, MIAF 23000-22, AOM AVIF v1.1.0), and decodes AV1 bitstreams (AOM AV1 Bitstream & Decoding Process Specification).
 
-## Status (M3)
+## Encoding
+
+```csharp
+byte[] avif = AvifEncoder.Encode(rgba, width, height, PixelFormat.Rgba32);                                   // quality 60, effort 4, 4:2:0
+byte[] exact = AvifEncoder.Encode(rgba, width, height, PixelFormat.Rgba32, new() { Lossless = true });
+byte[] hdr = AvifEncoder.Encode(rgb48, width, height, PixelFormat.Rgb48, new() { BitDepth = 10, Color = new() { Primaries = ColorPrimaries.BT2020, Transfer = TransferFunction.Pq } });
+byte[] avis = AvifEncoder.EncodeAnimation(frames, width, height, PixelFormat.Rgb24, new() { LoopCount = 0 });
+```
+
+The encoder covers 8, 10 and 12 bits in 4:2:0, 4:2:2, 4:4:4 and 4:0:0, lossy and lossless; straight or premultiplied alpha; ICC, Exif, XMP, orientation (`irot` / `imir`) and `clli`; and `avis` animations with inter prediction from the previous frame, an alpha track, per-frame durations and a loop count. `EncodePlanes` stores YCbCr planes without a colour conversion. RGB is converted in full range by BT.601, BT.2020 for BT.2020 primaries, or stored as GBR when lossless.
+
+It searches partitions, intra and inter modes, chroma from luma, filter intra, palettes, and transform sizes and types by rate and distortion, with rate-distortion optimised quantization, and picks deblocking and CDEF strengths by the error they leave. Prediction, reconstruction and every coding context are the decoder's own code, so what the encoder reconstructs is what a decoder shows: the tests compare every plane with ours and with libavif + dav1d. The bytes depend on neither the vector tier (Vector256, Vector128, scalar) nor the number of threads. What it does not do, and how it compares with libaom, is in [docs/known-gaps/avif.md](https://github.com/sdcb/SimdCodecs/blob/main/docs/known-gaps/avif.md) (in Chinese).
+
+## Decoder status (M3)
 
 Complete still-image and animated AVIF decoder integrated into the `Sdcb.SimdCodecs` facade (`AvifImageDecoder` implementing `IImageDecoder`, `IPlanarImageDecoder`, and `IMultiFrameImageDecoder`). Supports AV1 Profiles 0, 1 and 2 (8-, 10- and 12-bit; 4:2:0, 4:2:2, 4:4:4 and 4:0:0; lossless WHT), Intra + full Inter prediction (8-tap / 4-tap subpel filters, scaled references, temporal motion field projection, global and local warped motion, OBMC, compound average / distance / wedge / diff-weighted / inter-intra, `show_existing_frame`, 8-slot reference store with saved CDFs), Palette, IntraBC, Superres (§7.16), Film Grain synthesis (§7.18.3), Segmentation, Delta-Q / Delta-LF, Quantization Matrices, Multi-tile, Deblocking, CDEF, and Wiener / SGR Loop Restoration. Container support covers `av01`, `grid`, `iden`, `iovl` overlay, layered scalable `a1lx` / `a1op`, animated `avis` sequences (`moov` / `trak` / `stbl` + synchronized `auxv` alpha track, variable `stts` durations, `elst` loop counts, `stss` random-access keyframe seek via `ImageDecoder.Open` / `TryOpenFrames`), straight and premultiplied `auxl` alpha, `clap` / `irot` / `imir` transforms, `colr` (nclx & ICC) + `clli`, HDR PQ / HLG 16-bit output, ISO/IEC 21496-1 `tmap` gain maps (dual-path linear HDR floats + SDR base), and Exif / XMP / `thmb` metadata. All 40/40 fixtures (35 stills + 5 animated sequences, 181 frames total) in `Fixtures/avif/avif-golden.tsv` match `libavif 1.4.2 + dav1d 1.5.5` plane-for-plane with zero bit error.
 
