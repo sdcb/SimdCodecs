@@ -3,6 +3,7 @@ using System.Buffers;
 using System.IO;
 using System.Threading;
 using Sdcb.SimdCodecs.Abstractions;
+using Sdcb.SimdCodecs.Avif;
 using Sdcb.SimdCodecs.Bmp;
 using Sdcb.SimdCodecs.Gif;
 using Sdcb.SimdCodecs.Ico;
@@ -25,6 +26,7 @@ public static partial class ImageCodecs
         JpegImageEncoder.Registration,
         TiffImageEncoder.Registration,
         WebpImageEncoder.Registration,
+        AvifImageEncoder.Registration,
         GifImageEncoder.Registration,
         BmpImageEncoder.Registration,
         IcoImageEncoder.Registration,
@@ -49,8 +51,8 @@ public static partial class ImageCodecs
 
     /// <summary>
     /// Enables encoding to a format the facade does not encode out of the box, or replaces the encoder for one
-    /// (<c>ImageCodecs.RegisterEncoder(MyEncoder.Registration)</c>). PNG, JPEG, TIFF, WebP, GIF, BMP, ICO, QOI and Netpbm
-    /// are built in. Registering the same encoder again does nothing; a later registration for a format replaces
+    /// (<c>ImageCodecs.RegisterEncoder(MyEncoder.Registration)</c>). PNG, JPEG, TIFF, WebP, AVIF, GIF, BMP, ICO, QOI and
+    /// Netpbm are built in. Registering the same encoder again does nothing; a later registration for a format replaces
     /// the earlier one.
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="registration"/> is null.</exception>

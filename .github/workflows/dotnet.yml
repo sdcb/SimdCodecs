@@ -86,7 +86,8 @@ jobs:
     # packet split over several APP1 segments) that JpegExtendedXmpTests joins.
     # Binary only as well.
     #
-    # libavif16 is libavif's shared library: AvifRgbOracleTests converts YUV planes
+    # libavif16 is libavif's shared library: AvifEncoderOracleTests decodes our files
+    # with it, and AvifRgbOracleTests converts YUV planes
     # to RGB with its avifImageYUVToRGB to check our AVIF colour stage. Binary only,
     # through its public API (AvifRgbOracle self-checks the struct layout it uses).
     - name: Install codec oracles
@@ -194,7 +195,7 @@ jobs:
     - name: Install dwebp
       if: matrix.group == 'webp'
       run: sudo apt-get update && sudo apt-get install -y webp
-    # The AVIF colour stage's oracle (AvifRgbOracleTests): libavif's shared library, binary only.
+    # The AVIF encoder's and colour stage's oracle (AvifEncoderOracleTests, AvifRgbOracleTests): libavif's shared library, binary only.
     - name: Install libavif
       if: matrix.group == 'avif'
       run: sudo apt-get update && sudo apt-get install -y libavif16

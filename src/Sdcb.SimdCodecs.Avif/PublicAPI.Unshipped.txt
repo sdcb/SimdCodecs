@@ -45,3 +45,91 @@ static Sdcb.SimdCodecs.Avif.AvifImageDecoder.TryOpenFrames(System.ReadOnlyMemory
 static Sdcb.SimdCodecs.Avif.AvifImageDecoder.TryReadInfo(System.ReadOnlySpan<byte> data, out Sdcb.SimdCodecs.Abstractions.ImageInfo info) -> bool
 static Sdcb.SimdCodecs.Avif.AvifImageDecoder.TryReadMetadata(System.ReadOnlySpan<byte> data, out Sdcb.SimdCodecs.Abstractions.ImageMetadata? metadata) -> bool
 static Sdcb.SimdCodecs.Avif.AvifImageDecoder.TryReadPlanarInfo(System.ReadOnlySpan<byte> data, out Sdcb.SimdCodecs.Abstractions.PlanarInfo info) -> bool
+~override Sdcb.SimdCodecs.Avif.AvifAnimationFrame.Equals(object obj) -> bool
+~override Sdcb.SimdCodecs.Avif.AvifAnimationFrame.ToString() -> string
+~override Sdcb.SimdCodecs.Avif.AvifContentLight.Equals(object obj) -> bool
+~override Sdcb.SimdCodecs.Avif.AvifContentLight.ToString() -> string
+const Sdcb.SimdCodecs.Avif.AvifEncoder.MaximumDimension = 65535 -> int
+override Sdcb.SimdCodecs.Avif.AvifAnimationFrame.GetHashCode() -> int
+override Sdcb.SimdCodecs.Avif.AvifContentLight.GetHashCode() -> int
+override Sdcb.SimdCodecs.Avif.AvifEncodeOptions.<Clone>$() -> Sdcb.SimdCodecs.Avif.AvifEncodeOptions!
+override Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Equals(object? obj) -> bool
+override Sdcb.SimdCodecs.Avif.AvifEncodeOptions.GetHashCode() -> int
+override Sdcb.SimdCodecs.Avif.AvifEncodeOptions.ToString() -> string!
+override sealed Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Equals(Sdcb.SimdCodecs.Abstractions.EncodeOptions? other) -> bool
+Sdcb.SimdCodecs.Avif.AvifAnimationFrame
+Sdcb.SimdCodecs.Avif.AvifAnimationFrame.AvifAnimationFrame() -> void
+Sdcb.SimdCodecs.Avif.AvifAnimationFrame.AvifAnimationFrame(System.ReadOnlyMemory<byte> Pixels, System.TimeSpan Duration) -> void
+Sdcb.SimdCodecs.Avif.AvifAnimationFrame.Deconstruct(out System.ReadOnlyMemory<byte> Pixels, out System.TimeSpan Duration) -> void
+Sdcb.SimdCodecs.Avif.AvifAnimationFrame.Duration.get -> System.TimeSpan
+Sdcb.SimdCodecs.Avif.AvifAnimationFrame.Duration.init -> void
+Sdcb.SimdCodecs.Avif.AvifAnimationFrame.Equals(Sdcb.SimdCodecs.Avif.AvifAnimationFrame other) -> bool
+Sdcb.SimdCodecs.Avif.AvifAnimationFrame.Pixels.get -> System.ReadOnlyMemory<byte>
+Sdcb.SimdCodecs.Avif.AvifAnimationFrame.Pixels.init -> void
+Sdcb.SimdCodecs.Avif.AvifContentLight
+Sdcb.SimdCodecs.Avif.AvifContentLight.AvifContentLight() -> void
+Sdcb.SimdCodecs.Avif.AvifContentLight.AvifContentLight(ushort MaxContentLightLevel, ushort MaxPictureAverageLightLevel) -> void
+Sdcb.SimdCodecs.Avif.AvifContentLight.Deconstruct(out ushort MaxContentLightLevel, out ushort MaxPictureAverageLightLevel) -> void
+Sdcb.SimdCodecs.Avif.AvifContentLight.Equals(Sdcb.SimdCodecs.Avif.AvifContentLight other) -> bool
+Sdcb.SimdCodecs.Avif.AvifContentLight.MaxContentLightLevel.get -> ushort
+Sdcb.SimdCodecs.Avif.AvifContentLight.MaxContentLightLevel.init -> void
+Sdcb.SimdCodecs.Avif.AvifContentLight.MaxPictureAverageLightLevel.get -> ushort
+Sdcb.SimdCodecs.Avif.AvifContentLight.MaxPictureAverageLightLevel.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.AlphaQuality.get -> int
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.AlphaQuality.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.AvifEncodeOptions() -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.BitDepth.get -> int
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.BitDepth.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Color.get -> Sdcb.SimdCodecs.Abstractions.ColorEncoding?
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Color.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.ContentLight.get -> Sdcb.SimdCodecs.Avif.AvifContentLight?
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.ContentLight.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Effort.get -> int
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Effort.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Equals(Sdcb.SimdCodecs.Avif.AvifEncodeOptions? other) -> bool
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Exif.get -> byte[]?
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Exif.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.IccProfile.get -> byte[]?
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.IccProfile.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.LoopCount.get -> int
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.LoopCount.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Lossless.get -> bool
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Lossless.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.MaxDegreeOfParallelism.get -> int
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.MaxDegreeOfParallelism.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.MaxKeyframeDistance.get -> int
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.MaxKeyframeDistance.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Orientation.get -> Sdcb.SimdCodecs.Abstractions.ImageOrientation?
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Orientation.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.PremultiplyAlpha.get -> bool
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.PremultiplyAlpha.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Quality.get -> int
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Quality.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Subsampling.get -> Sdcb.SimdCodecs.Avif.AvifSubsampling
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Subsampling.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Xmp.get -> byte[]?
+Sdcb.SimdCodecs.Avif.AvifEncodeOptions.Xmp.init -> void
+Sdcb.SimdCodecs.Avif.AvifEncoder
+Sdcb.SimdCodecs.Avif.AvifImageEncoder
+Sdcb.SimdCodecs.Avif.AvifImageEncoder.AvifImageEncoder() -> void
+Sdcb.SimdCodecs.Avif.AvifSubsampling
+Sdcb.SimdCodecs.Avif.AvifSubsampling.Auto = 0 -> Sdcb.SimdCodecs.Avif.AvifSubsampling
+Sdcb.SimdCodecs.Avif.AvifSubsampling.Yuv400 = 4 -> Sdcb.SimdCodecs.Avif.AvifSubsampling
+Sdcb.SimdCodecs.Avif.AvifSubsampling.Yuv420 = 1 -> Sdcb.SimdCodecs.Avif.AvifSubsampling
+Sdcb.SimdCodecs.Avif.AvifSubsampling.Yuv422 = 2 -> Sdcb.SimdCodecs.Avif.AvifSubsampling
+Sdcb.SimdCodecs.Avif.AvifSubsampling.Yuv444 = 3 -> Sdcb.SimdCodecs.Avif.AvifSubsampling
+static Sdcb.SimdCodecs.Avif.AvifAnimationFrame.operator !=(Sdcb.SimdCodecs.Avif.AvifAnimationFrame left, Sdcb.SimdCodecs.Avif.AvifAnimationFrame right) -> bool
+static Sdcb.SimdCodecs.Avif.AvifAnimationFrame.operator ==(Sdcb.SimdCodecs.Avif.AvifAnimationFrame left, Sdcb.SimdCodecs.Avif.AvifAnimationFrame right) -> bool
+static Sdcb.SimdCodecs.Avif.AvifContentLight.operator !=(Sdcb.SimdCodecs.Avif.AvifContentLight left, Sdcb.SimdCodecs.Avif.AvifContentLight right) -> bool
+static Sdcb.SimdCodecs.Avif.AvifContentLight.operator ==(Sdcb.SimdCodecs.Avif.AvifContentLight left, Sdcb.SimdCodecs.Avif.AvifContentLight right) -> bool
+static Sdcb.SimdCodecs.Avif.AvifEncodeOptions.operator !=(Sdcb.SimdCodecs.Avif.AvifEncodeOptions? left, Sdcb.SimdCodecs.Avif.AvifEncodeOptions? right) -> bool
+static Sdcb.SimdCodecs.Avif.AvifEncodeOptions.operator ==(Sdcb.SimdCodecs.Avif.AvifEncodeOptions? left, Sdcb.SimdCodecs.Avif.AvifEncodeOptions? right) -> bool
+static Sdcb.SimdCodecs.Avif.AvifEncoder.Encode(System.ReadOnlySpan<byte> pixels, int width, int height, Sdcb.SimdCodecs.Abstractions.PixelFormat format, Sdcb.SimdCodecs.Avif.AvifEncodeOptions? options = null, int stride = 0, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> byte[]!
+static Sdcb.SimdCodecs.Avif.AvifEncoder.Encode(System.ReadOnlySpan<byte> pixels, int width, int height, Sdcb.SimdCodecs.Abstractions.PixelFormat format, System.IO.Stream! output, Sdcb.SimdCodecs.Avif.AvifEncodeOptions? options = null, int stride = 0, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> void
+static Sdcb.SimdCodecs.Avif.AvifEncoder.EncodeAnimation(System.Collections.Generic.IReadOnlyList<Sdcb.SimdCodecs.Avif.AvifAnimationFrame>! frames, int width, int height, Sdcb.SimdCodecs.Abstractions.PixelFormat format, Sdcb.SimdCodecs.Avif.AvifEncodeOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> byte[]!
+static Sdcb.SimdCodecs.Avif.AvifEncoder.EncodePlanes(System.ReadOnlySpan<ushort> y, System.ReadOnlySpan<ushort> cb, System.ReadOnlySpan<ushort> cr, int width, int height, int bitDepth, Sdcb.SimdCodecs.Abstractions.MatrixCoefficients matrix, Sdcb.SimdCodecs.Avif.AvifEncodeOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> byte[]!
+static Sdcb.SimdCodecs.Avif.AvifImageEncoder.Create(System.Buffers.IBufferWriter<byte>! output, Sdcb.SimdCodecs.Abstractions.EncodeOptions? options = null) -> Sdcb.SimdCodecs.Abstractions.IImageEncoderSession!
+static Sdcb.SimdCodecs.Avif.AvifImageEncoder.Format.get -> Sdcb.SimdCodecs.Abstractions.ImageFormat
+static Sdcb.SimdCodecs.Avif.AvifImageEncoder.GetClosestInputFormat(Sdcb.SimdCodecs.Abstractions.PixelFormat requested) -> Sdcb.SimdCodecs.Abstractions.PixelFormat
+static Sdcb.SimdCodecs.Avif.AvifImageEncoder.Registration.get -> Sdcb.SimdCodecs.Abstractions.ImageEncoderRegistration!

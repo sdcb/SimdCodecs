@@ -4,7 +4,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Pure C# image codecs for .NET 10, as fast as libjpeg-turbo, libpng and libwebp, with no native binaries: JPEG, PNG, TIFF, WebP, GIF, BMP, ICO / CUR, QOI, Netpbm, JPEG 2000 and JBIG2, plus EXIF and ICC, and HEIF / HEIC decoding as an opt-in package.
+Pure C# image codecs for .NET 10, as fast as libjpeg-turbo, libpng and libwebp, with no native binaries: JPEG, PNG, TIFF, WebP, AVIF, GIF, BMP, ICO / CUR, QOI, Netpbm, JPEG 2000 and JBIG2, plus EXIF and ICC, and HEIF / HEIC decoding as an opt-in package.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://cv-public.sdcb.ai/simdcodecs/readme/speed-v1-dark.png">
@@ -51,7 +51,7 @@ using Sdcb.SimdCodecs;
 using Sdcb.SimdCodecs.Abstractions;
 using Sdcb.SimdCodecs.Jpeg;
 
-byte[] file = File.ReadAllBytes("photo.webp");   // JPEG, PNG, TIFF, WebP, GIF, BMP, ICO, CUR, QOI, Netpbm, JPEG 2000 or JBIG2
+byte[] file = File.ReadAllBytes("photo.webp");   // JPEG, PNG, TIFF, WebP, AVIF, GIF, BMP, ICO, CUR, QOI, Netpbm, JPEG 2000 or JBIG2
 
 // The facade sniffs the format from the magic bytes. One call gives the pixels in the layout you ask for,
 // turned upright by the EXIF orientation; it throws NotSupportedException for a format it does not decode
@@ -95,7 +95,7 @@ ImageCodecs.Register(HeifImageDecoder.Registration);
 - `ImageCodecs.TryOpenFrames(file, out reader)`: every frame by index, in any layout: animated WebP / GIF / APNG frames with durations, multi-page TIFF and JBIG2 pages, the images of an icon. `reader.EnumerateFramesInto(buffer, stride, format)` plays them through one buffer.
 - `ImageCodecs.Encode(image, format, stream | writer, options)` / `Encode(pixels, width, height, pixelFormat, format, …)` / `CreateEncoder(format, writer)`: every encoder takes every `PixelFormat`, rows at any stride, and writes the image's metadata; `GetClosestInputFormat` shows where an 8-bit format narrows. The options are the format's own type (`JpegEncodeOptions`, `WebpLossyEncodeOptions`, …; null for its defaults); WebP with no options is lossy. An encoder session takes the image in bands and several frames for an animation.
 - `ImageCodecs.TryReadPlanarInfo` / `TryDecodePlanes`: the YCbCr planes as coded (HEIF), for video pipelines and GPU upload.
-- `ImageCodecs.DetectFormat(file)`: also names formats it recognises but does not decode (AVIF, JPEG XL, …); `IsDecodable(format)` tells the two apart.
+- `ImageCodecs.DetectFormat(file)`: also names formats it recognises but does not decode (JPEG XL, …); `IsDecodable(format)` tells the two apart.
 
 The facade covers what every format has in common. Each format package has a richer API of its own: TIFF segment reads, WebP animation seeking by timestamp, Ultra HDR reconstruction, lossless JPEG (`LosslessJpeg.FromMemory`, SOF3, which the facade rejects) and more. What the facade and each codec do not do is listed in [docs/known-gaps.md](docs/known-gaps.md) (in Chinese).
 
@@ -129,6 +129,7 @@ await png.CommitAsync();
 | PNG | [`Sdcb.SimdCodecs.Png`](https://www.nuget.org/packages/Sdcb.SimdCodecs.Png) | ✅ | ✅ | All bit depths; lossy palette quantization (the pngquant use case); APNG; HDR signalling (cICP, mDCV, cLLI) |
 | TIFF | [`Sdcb.SimdCodecs.Tiff`](https://www.nuget.org/packages/Sdcb.SimdCodecs.Tiff) | ✅ | ✅ | Multi-page, BigTIFF, 8/16/32-bit integer and float, strips or tiles; JPEG, Deflate, LZW, PackBits, CCITT G3/G4 |
 | WebP | [`Sdcb.SimdCodecs.Webp`](https://www.nuget.org/packages/Sdcb.SimdCodecs.Webp) | ✅ | ✅ | Lossy, lossless, alpha, animation with seeking; byte-exact with libwebp; encodes lossy and lossless stills and animations |
+| AVIF | [`Sdcb.SimdCodecs.Avif`](https://www.nuget.org/packages/Sdcb.SimdCodecs.Avif) | ✅ | ✅ | AV1 at 8, 10 and 12 bits, every chroma format, alpha, HDR, gain maps, `avis` animation; planes byte-exact with dav1d; encodes lossy and lossless stills and animations |
 | GIF | [`Sdcb.SimdCodecs.Gif`](https://www.nuget.org/packages/Sdcb.SimdCodecs.Gif) | ✅ | ✅ | Animation with seeking; encodes exact or perceptually quantized palettes with dithering |
 | BMP | [`Sdcb.SimdCodecs.Bmp`](https://www.nuget.org/packages/Sdcb.SimdCodecs.Bmp) | ✅ | ✅ | Every Windows and OS/2 variant, RLE, bit fields, embedded PNG; pixel-for-pixel identical to WIC |
 | ICO / CUR | [`Sdcb.SimdCodecs.Ico`](https://www.nuget.org/packages/Sdcb.SimdCodecs.Ico) | ✅ | ✅ | Every image of an icon or cursor, PNG or DIB, hotspots; multi-size encoding |
@@ -158,6 +159,7 @@ await png.CommitAsync();
 - **Pnm**: Netpbm: P1–P6 plain and raw at any maximum up to 65535 (16-bit samples above 255), PAM (P7) with 1–4 channels, PFM (`Pf` / `PF`) as float samples; only a file's first image. Encodes every format; plain output keeps lines within 70 characters. Matches ImageMagick exactly, both ways.
 - **Jpeg2000**: T.800 Part 1, J2K codestreams and JP2 files; JP2 channel definitions (`cdef`) for alpha; decode at a reduced resolution level; tiles, code-blocks and the wavelet run on all cores. Lossless decode is bit-identical to libopenjp2.
 - **Jbig2**: T.88 as embedded in PDF (`/JBIG2Decode`, with global segments) and standalone files: generic, refinement, text and halftone regions, pattern and symbol dictionaries.
+- **Avif**: AV1 still pictures and image sequences over the ISOBMFF item model, every profile and bit depth. `AvifEncoder.Encode` writes stills (quality 0–100, effort 0–9, lossless, alpha, ICC / Exif / XMP, orientation, HDR signalling), `EncodeAnimation` writes `avis` sequences with inter prediction, `EncodePlanes` takes YCbCr planes as they are.
 - **Exif**: reads JPEG, TIFF, PNG, WebP, HEIF and AVIF; `ExifWriter` builds a blob for `JpegEncodeOptions.Exif` and the other encoders.
 - **Heif**: ISO/IEC 23008-12 still images over the ISOBMFF item model: HEVC intra decoding (H.265 Main, Main 10, Main Still Picture, 4:2:0), `grid` tiles decoded in parallel, `clap` / `irot` / `imir` applied, ICC passed through, nclx / VUI colour reported; Main 10 decodes to 16-bit samples; PQ / HLG refuse the 8-bit layouts. Alpha, gain maps, sequences and range-extension profiles are not decoded. See the package README.
 

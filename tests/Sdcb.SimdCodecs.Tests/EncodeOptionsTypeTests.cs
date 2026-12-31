@@ -1,5 +1,6 @@
 using System.Buffers;
 using Sdcb.SimdCodecs.Abstractions;
+using Sdcb.SimdCodecs.Avif;
 using Sdcb.SimdCodecs.Bmp;
 using Sdcb.SimdCodecs.Gif;
 using Sdcb.SimdCodecs.Ico;
@@ -29,7 +30,7 @@ public sealed class EncodeOptionsTypeTests
 
     private static readonly ImageFormat[] AllFormats =
     [
-        ImageFormat.Png, ImageFormat.Jpeg, ImageFormat.Tiff, ImageFormat.Webp, ImageFormat.Gif,
+        ImageFormat.Png, ImageFormat.Jpeg, ImageFormat.Tiff, ImageFormat.Webp, ImageFormat.Avif, ImageFormat.Gif,
         ImageFormat.Bmp, ImageFormat.Ico, ImageFormat.Qoi, ImageFormat.Pnm,
     ];
 
@@ -49,6 +50,7 @@ public sealed class EncodeOptionsTypeTests
         ImageFormat.Jpeg => [new JpegEncodeOptions()],
         ImageFormat.Tiff => [new TiffEncodeOptions()],
         ImageFormat.Webp => [new WebpLossyEncodeOptions(), new WebpLosslessEncodeOptions(), new WebpAnimationEncodeOptions()],
+        ImageFormat.Avif => [new AvifEncodeOptions()],
         ImageFormat.Gif => [new GifEncodeOptions()],
         ImageFormat.Bmp => [new BmpEncodeOptions()],
         ImageFormat.Pnm => [new PnmEncodeOptions()],
@@ -61,6 +63,7 @@ public sealed class EncodeOptionsTypeTests
         ImageFormat.Jpeg => JpegImageEncoder.Create(output, options),
         ImageFormat.Tiff => TiffImageEncoder.Create(output, options),
         ImageFormat.Webp => WebpImageEncoder.Create(output, options),
+        ImageFormat.Avif => AvifImageEncoder.Create(output, options),
         ImageFormat.Gif => GifImageEncoder.Create(output, options),
         ImageFormat.Bmp => BmpImageEncoder.Create(output, options),
         ImageFormat.Ico => IcoImageEncoder.Create(output, options),

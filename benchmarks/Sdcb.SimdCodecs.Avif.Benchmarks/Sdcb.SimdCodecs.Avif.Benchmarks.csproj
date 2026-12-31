@@ -19,6 +19,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Sdcb.SimdCodecs.Avif\Sdcb.SimdCodecs.Avif.csproj" />
+    <!-- The encode command reads the PNG masters and compares with our WebP. -->
+    <ProjectReference Include="..\..\src\Sdcb.SimdCodecs\Sdcb.SimdCodecs.csproj" />
+    <Compile Include="..\..\tools\avif-fixtures\NativeAvifFull.cs" Link="NativeAvifFull.cs" />
   </ItemGroup>
 
   <!--
